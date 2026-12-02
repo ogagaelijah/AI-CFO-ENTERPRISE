@@ -1,4 +1,6 @@
+
 // src/interfaces/http/server.js
+// v2.25.0-prod — Adds the subscription expiry reminder cron.
 // v2.24.0-prod — Adds Admin Partner Payout routes.
 // v2.23.0-prod — Starts the auto-renewal cron.
 // v2.22.0-prod — Adds Partner Referral routes.
@@ -267,6 +269,21 @@ const server = app.listen(PORT, () => {
     logger.info('auto-renewal: cron scheduled for 02:00 AM Africa/Lagos');
   } catch (err) {
     logger.error({ err: err.message }, 'auto-renewal: failed to schedule cron');
+  }
+
+  // ★ Subscription Expiry Reminder cron (9:00 AM Africa/Lagos)
+  try {
+    const {
+      startSubscriptionExpiryReminderCron,
+    } = require('../../jobs/subscriptionExpiryReminderJob');
+
+    startSubscriptionExpiryReminderCron();
+    logger.info('subscription expiry reminders: cron scheduled for 09:00 AM Africa/Lagos');
+  } catch (err) {
+    logger.error(
+      { err: err.message },
+      'subscription expiry reminders: failed to schedule cron'
+    );
   }
 });
 
