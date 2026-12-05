@@ -1,12 +1,12 @@
-
 // frontend/src/App.jsx
+// v3.2.1 — Adds ScrollToTop, removes hardcoded Google Client ID fallback.
 // v3.2.0 — Adds public Terms of Service and Privacy Policy pages.
 // v3.1.0 — Restricts /debtors route to non-Cashiers.
 // v3.0.0 — Adds Google OAuth Provider and Onboarding route.
 // v2.9.0 — Adds Admin Partner Payouts route.
 
-import { lazy, Suspense } from 'react';
-import { BrowserRouter, Routes, Route, Navigate, useParams } from 'react-router-dom';
+import { lazy, Suspense, useEffect } from 'react';
+import { BrowserRouter, Routes, Route, Navigate, useParams, useLocation } from 'react-router-dom';
 import { GoogleOAuthProvider } from '@react-oauth/google';
 import { ThemeProvider } from './context/ThemeContext';
 import { AuthProvider } from './context/AuthContext';
@@ -77,6 +77,17 @@ function ReferralRedirect() {
   return <Navigate to="/register" replace />;
 }
 
+// NEW: Scroll to top on page change, but respect hash links like /#features
+function ScrollToTop() {
+  const { pathname, hash } = useLocation();
+  useEffect(() => {
+    if (!hash) {
+      window.scrollTo(0, 0);
+    }
+  }, [pathname, hash]);
+  return null;
+}
+
 function PageLoader() {
   return (
     <div className="min-h-screen flex items-center justify-center bg-gray-50 dark:bg-slate-900">
@@ -89,7 +100,7 @@ function PageLoader() {
 }
 
 function App() {
-  const GOOGLE_CLIENT_ID = import.meta.env.VITE_GOOGLE_CLIENT_ID || '264411909899-7dit8iu4b93gunb11c0oeracrbqb31rd.apps.googleusercontent.com';
+  const GOOGLE_CLIENT_ID = import.meta.env.VITE_GOOGLE_CLIENT_ID;
 
   return (
     <GoogleOAuthProvider clientId={GOOGLE_CLIENT_ID}>
@@ -97,6 +108,7 @@ function App() {
         <AuthProvider>
           <NotificationProvider>
             <BrowserRouter>
+              <ScrollToTop />
               <Suspense fallback={<PageLoader />}>
                 <Routes>
                   {/* Public Routes */}

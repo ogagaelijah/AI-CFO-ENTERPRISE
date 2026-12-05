@@ -1,3 +1,5 @@
+// frontend/src/components/Landing/PricingSection.jsx
+// v1.1.0 — Konna-style visual upgrade. Preserves all API and routing logic.
 
 import { useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
@@ -107,25 +109,25 @@ const PricingSection = ({ headingLevel = 'h2' }) => {
     <section
       id="pricing"
       ref={sectionRef}
-      className="py-20 px-4 bg-white dark:bg-slate-800 transition-colors duration-300"
+      className="py-24 px-4 bg-white dark:bg-slate-800 transition-colors duration-300"
     >
       <div className="max-w-6xl mx-auto">
-        <Heading className="text-2xl md:text-3xl font-bold text-center text-gray-900 dark:text-white mb-4 fade-in">
+        <Heading className="text-display-md font-bold text-center text-gray-900 dark:text-white mb-4 fade-in">
           Simple, transparent pricing
         </Heading>
 
-        <p className="text-center text-gray-600 dark:text-gray-400 mb-8 fade-in">
+        <p className="text-center text-lg text-gray-600 dark:text-gray-400 mb-10 fade-in">
           Start with a 14-day Pro trial. No card required.
         </p>
 
         <div className="flex justify-center mb-12 fade-in">
-          <div className="inline-flex items-center bg-gray-100 dark:bg-slate-900 rounded-full p-1">
+          <div className="inline-flex items-center bg-gray-100 dark:bg-slate-900 rounded-full p-1 border border-gray-200 dark:border-slate-700">
             <button
               onClick={() => setBillingCycle('monthly')}
-              className={`px-4 py-2 md:px-5 md:py-2 text-xs md:text-sm font-medium rounded-full transition ${
+              className={`px-6 py-2.5 text-sm font-semibold rounded-full transition-all duration-300 ${
                 billingCycle === 'monthly'
-                  ? 'bg-white dark:bg-slate-700 text-gray-900 dark:text-white shadow'
-                  : 'text-gray-600 dark:text-gray-400'
+                  ? 'bg-white dark:bg-slate-700 text-gray-900 dark:text-white shadow-sm'
+                  : 'text-gray-600 dark:text-gray-400 hover:text-gray-900 dark:hover:text-white'
               }`}
             >
               Monthly
@@ -133,14 +135,14 @@ const PricingSection = ({ headingLevel = 'h2' }) => {
 
             <button
               onClick={() => setBillingCycle('yearly')}
-              className={`px-4 py-2 md:px-5 md:py-2 text-xs md:text-sm font-medium rounded-full transition flex items-center gap-2 ${
+              className={`px-6 py-2.5 text-sm font-semibold rounded-full transition-all duration-300 flex items-center gap-2 ${
                 billingCycle === 'yearly'
-                  ? 'bg-white dark:bg-slate-700 text-gray-900 dark:text-white shadow'
-                  : 'text-gray-600 dark:text-gray-400'
+                  ? 'bg-white dark:bg-slate-700 text-gray-900 dark:text-white shadow-sm'
+                  : 'text-gray-600 dark:text-gray-400 hover:text-gray-900 dark:hover:text-white'
               }`}
             >
               Annual
-              <span className="px-2 py-0.5 text-xs font-semibold rounded-full bg-green-100 dark:bg-green-900/30 text-green-700 dark:text-green-300">
+              <span className="px-2 py-0.5 text-xs font-bold rounded-full bg-green-100 dark:bg-green-900/30 text-green-700 dark:text-green-300">
                 Save 17%
               </span>
             </button>
@@ -156,7 +158,7 @@ const PricingSection = ({ headingLevel = 'h2' }) => {
             {plansError}
           </div>
         ) : (
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-8">
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-8 items-center">
             {plans.map((plan, index) => {
               const isYearly = billingCycle === 'yearly';
               const amount = isYearly
@@ -172,15 +174,15 @@ const PricingSection = ({ headingLevel = 'h2' }) => {
               return (
                 <div
                   key={plan.id}
-                  className={`card relative text-center fade-in ${
+                  className={`card relative flex flex-col text-center fade-in ${
                     isPopular
-                      ? 'border-2 border-primary-500 dark:border-gold-400 shadow-lg'
-                      : ''
+                      ? 'border-2 border-primary-600 dark:border-gold-400 shadow-xl md:scale-105 z-10 bg-white dark:bg-slate-800 py-10'
+                      : 'bg-white dark:bg-slate-800'
                   }`}
                   style={{ transitionDelay: `${index * 150}ms` }}
                 >
                   {isPopular && (
-                    <span className="absolute -top-3 left-1/2 -translate-x-1/2 px-4 py-1 text-xs font-semibold text-white bg-primary-500 dark:bg-gold-500 dark:text-slate-900 rounded-full whitespace-nowrap">
+                    <span className="absolute -top-3.5 left-1/2 -translate-x-1/2 px-4 py-1 text-xs font-bold tracking-wide uppercase text-white bg-primary-600 dark:bg-gold-500 dark:text-slate-900 rounded-full whitespace-nowrap shadow-md">
                       Most Popular
                     </span>
                   )}
@@ -189,50 +191,52 @@ const PricingSection = ({ headingLevel = 'h2' }) => {
                     {plan.name}
                   </h3>
 
-                  <p className="text-sm text-gray-500 dark:text-gray-400 mt-1 min-h-[40px]">
+                  <p className="text-sm text-gray-500 dark:text-gray-400 mt-2 min-h-[40px] px-4">
                     {plan.description}
                   </p>
 
-                  <div className="my-4">
-                    <span className="text-3xl md:text-4xl font-bold text-primary-600 dark:text-gold-400">
+                  <div className="my-6">
+                    <span className="text-4xl md:text-5xl font-extrabold text-gray-900 dark:text-white">
                       ₦{Number(amount || 0).toLocaleString()}
                     </span>
 
-                    <span className="text-base font-normal text-gray-500 dark:text-gray-400">
+                    <span className="text-base font-medium text-gray-500 dark:text-gray-400">
                       /{isYearly ? 'year' : 'month'}
                     </span>
 
                     {isYearly && plan.pricing?.yearlySavings > 0 && (
-                      <p className="text-xs text-green-600 dark:text-green-400 mt-1">
+                      <p className="text-xs font-medium text-green-600 dark:text-green-400 mt-2">
                         Save ₦{plan.pricing.yearlySavings.toLocaleString()} vs monthly
                       </p>
                     )}
                   </div>
 
-                  <ul className="text-left text-gray-600 dark:text-gray-400 space-y-2 mb-6 min-h-[200px]">
+                  <ul className="text-left text-gray-600 dark:text-gray-400 space-y-3 mb-8 px-2 flex-1">
                     {featureList.slice(0, 6).map((label, i) => (
                       <li key={i} className="flex items-start">
-                        <Check className="w-5 h-5 text-green-500 mr-2 flex-shrink-0 mt-0.5" />
-                        <span>{label}</span>
+                        <div className="p-0.5 rounded-full bg-green-100 dark:bg-green-900/30 mr-3 mt-0.5 shrink-0">
+                          <Check className="w-3.5 h-3.5 text-green-600 dark:text-green-400" />
+                        </div>
+                        <span className="text-sm font-medium">{label}</span>
                       </li>
                     ))}
 
                     {featureList.length > 6 && (
-                      <li className="text-xs text-gray-500 dark:text-gray-400 italic">
-                        + {featureList.length - 6} more features
+                      <li className="text-sm font-medium text-gray-400 dark:text-gray-500 italic mt-2 pt-2 border-t border-gray-100 dark:border-slate-700">
+                        + {featureList.length - 6} more features included
                       </li>
                     )}
                   </ul>
 
                   <Link
                     to={`/register?plan=${plan.id}`}
-                    className={`block w-full py-3 rounded-lg font-medium transition text-center ${
+                    className={`block w-full py-3.5 rounded-xl font-bold transition-all duration-300 text-center mt-auto ${
                       isPopular
-                        ? 'bg-primary-600 hover:bg-primary-700 text-white shadow-md hover:shadow-lg'
-                        : 'bg-gray-100 dark:bg-slate-700 text-gray-700 dark:text-gray-300 hover:bg-gray-200 dark:hover:bg-slate-600'
+                        ? 'bg-primary-600 hover:bg-primary-700 text-white shadow-glow hover:shadow-lg'
+                        : 'bg-gray-100 dark:bg-slate-700 text-gray-900 dark:text-white hover:bg-gray-200 dark:hover:bg-slate-600'
                     }`}
                   >
-                    Start 14-day free trial
+                    Start free trial
                   </Link>
                 </div>
               );
@@ -240,7 +244,7 @@ const PricingSection = ({ headingLevel = 'h2' }) => {
           </div>
         )}
 
-        <p className="text-center text-sm text-gray-500 dark:text-gray-400 mt-8 fade-in">
+        <p className="text-center text-sm font-medium text-gray-500 dark:text-gray-400 mt-10 fade-in">
           All paid plans include a 14-day free trial. Cancel anytime.
         </p>
       </div>
