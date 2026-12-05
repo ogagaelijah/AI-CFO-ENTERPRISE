@@ -1,5 +1,5 @@
 // frontend/src/components/Landing/Navbar.jsx
-// v1.1.0 — Adds direct APK download button for Desktop and Mobile.
+// v1.2.0 — Visual maturity pass. Preserves all existing logic and routing.
 
 import { useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
@@ -8,7 +8,7 @@ import { Moon, Sun, Menu, X, ChevronDown, Smartphone } from 'lucide-react';
 import MegaMenu from './MegaMenu';
 import { NAV_ITEMS } from '../../data/navigation';
 
-const HOVER_CLOSE_DELAY = 120; // ms — prevents flicker when moving into panel
+const HOVER_CLOSE_DELAY = 120;
 
 export default function Navbar() {
   const { theme, toggleTheme } = useTheme();
@@ -17,7 +17,6 @@ export default function Navbar() {
   const [expandedMobile, setExpandedMobile] = useState(null); 
   const closeTimer = useRef(null);
 
-  // Clear any pending close timer on unmount
   useEffect(() => {
     return () => {
       if (closeTimer.current) clearTimeout(closeTimer.current);
@@ -51,18 +50,18 @@ export default function Navbar() {
   };
 
   return (
-    <header className="fixed top-0 left-0 right-0 bg-white/80 dark:bg-slate-900/80 backdrop-blur-md z-50 border-b border-gray-200 dark:border-slate-700 transition-colors duration-300">
+    <header className="fixed top-0 left-0 right-0 bg-white/90 dark:bg-slate-900/90 backdrop-blur-md z-50 border-b border-gray-200 dark:border-slate-800 transition-colors duration-300">
       <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
         <div className="flex items-center justify-between h-16">
           <Link to="/" className="flex items-center space-x-2">
-            <span className="text-2xl font-bold text-primary-600 dark:text-gold-400">AI CFO</span>
-            <span className="text-sm font-medium text-gray-600 dark:text-gray-400 hidden sm:inline">
+            <span className="text-2xl font-bold tracking-tight text-primary-600 dark:text-gold-400">AI CFO</span>
+            <span className="text-sm font-medium text-gray-500 dark:text-gray-400 hidden sm:inline tracking-wide">
               ENTERPRISE
             </span>
           </Link>
 
           {/* Desktop nav */}
-          <nav className="hidden md:flex items-center space-x-8">
+          <nav className="hidden md:flex items-center space-x-6">
             {NAV_ITEMS.map((item) => {
               const hasPanel = Array.isArray(item.columns) && item.columns.length > 0;
               const isOpen = openMenu === item.label;
@@ -72,7 +71,7 @@ export default function Navbar() {
                   <a
                     key={item.label}
                     href={item.href}
-                    className="text-gray-700 dark:text-gray-300 hover:text-primary-600 dark:hover:text-gold-400 transition"
+                    className="text-sm font-medium text-gray-700 dark:text-gray-300 hover:text-primary-600 dark:hover:text-gold-400 transition"
                   >
                     {item.label}
                   </a>
@@ -88,13 +87,13 @@ export default function Navbar() {
                 >
                   <a
                     href={item.href}
-                    className={`inline-flex items-center gap-1 text-gray-700 dark:text-gray-300 hover:text-primary-600 dark:hover:text-gold-400 transition ${
+                    className={`inline-flex items-center gap-1 text-sm font-medium text-gray-700 dark:text-gray-300 hover:text-primary-600 dark:hover:text-gold-400 transition ${
                       isOpen ? 'text-primary-600 dark:text-gold-400' : ''
                     }`}
                   >
                     {item.label}
                     <ChevronDown
-                      className={`w-4 h-4 transition-transform duration-200 ${
+                      className={`w-3.5 h-3.5 transition-transform duration-200 ${
                         isOpen ? 'rotate-180' : ''
                       }`}
                     />
@@ -105,38 +104,39 @@ export default function Navbar() {
           </nav>
 
           {/* Desktop right actions */}
-          <div className="hidden md:flex items-center space-x-4">
+          <div className="hidden md:flex items-center space-x-3">
             <button
               onClick={toggleTheme}
-              className="p-2 rounded-lg hover:bg-gray-100 dark:hover:bg-slate-700 transition"
+              className="p-2 rounded-lg hover:bg-gray-100 dark:hover:bg-slate-800 transition"
               aria-label="Toggle dark mode"
             >
               {theme === 'dark' ? (
-                <Sun className="w-5 h-5 text-gold-400" />
+                <Sun className="w-4 h-4 text-gold-400" />
               ) : (
-                <Moon className="w-5 h-5 text-gray-600" />
+                <Moon className="w-4 h-4 text-gray-500" />
               )}
             </button>
 
-            {/* Desktop Download Button */}
             <a
               href="/ai-cfo-app.apk"
               download
-              className="flex items-center gap-1.5 px-3 py-2 text-sm font-medium text-gray-700 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-slate-700 rounded-lg transition border border-gray-200 dark:border-slate-700"
+              className="flex items-center gap-1.5 px-3 py-1.5 text-sm font-medium text-gray-700 dark:text-gray-300 hover:bg-gray-50 dark:hover:bg-slate-800 rounded-md transition border border-gray-200 dark:border-slate-700 shadow-sm"
             >
-              <Smartphone className="w-4 h-4 text-green-500" />
+              <Smartphone className="w-3.5 h-3.5 text-green-500" />
               Get App
             </a>
 
+            <div className="w-px h-5 bg-gray-200 dark:bg-slate-700 mx-1"></div>
+
             <Link
               to="/login"
-              className="px-4 py-2 text-sm font-medium text-primary-600 dark:text-gold-400 hover:underline transition"
+              className="px-3 py-2 text-sm font-medium text-gray-600 dark:text-gray-300 hover:text-primary-600 dark:hover:text-gold-400 transition"
             >
               Log in
             </Link>
             <Link
               to="/register"
-              className="px-4 py-2 text-sm font-medium text-white bg-primary-600 dark:bg-gold-500 dark:text-slate-900 rounded-lg hover:bg-primary-700 dark:hover:bg-gold-600 transition shadow-md hover:shadow-lg"
+              className="px-4 py-2 text-sm font-medium text-white bg-primary-600 dark:bg-gold-500 dark:text-slate-900 rounded-lg hover:bg-primary-700 dark:hover:bg-gold-600 transition shadow-sm hover:shadow-md"
             >
               Sign up free
             </Link>
@@ -146,7 +146,7 @@ export default function Navbar() {
           <div className="flex items-center space-x-2 md:hidden">
             <button
               onClick={toggleTheme}
-              className="p-2 rounded-lg hover:bg-gray-100 dark:hover:bg-slate-700 transition"
+              className="p-2 rounded-lg hover:bg-gray-100 dark:hover:bg-slate-800 transition"
               aria-label="Toggle dark mode"
             >
               {theme === 'dark' ? (
@@ -157,7 +157,7 @@ export default function Navbar() {
             </button>
             <button
               onClick={() => setIsMobileOpen(!isMobileOpen)}
-              className="p-2 rounded-lg hover:bg-gray-100 dark:hover:bg-slate-700 transition"
+              className="p-2 rounded-lg hover:bg-gray-100 dark:hover:bg-slate-800 transition"
               aria-label="Toggle menu"
             >
               {isMobileOpen ? (
@@ -187,7 +187,7 @@ export default function Navbar() {
 
       {/* Mobile slide-down */}
       {isMobileOpen && (
-        <div className="md:hidden bg-white dark:bg-slate-900 border-b border-gray-200 dark:border-slate-700 shadow-lg max-h-[calc(100vh-4rem)] overflow-y-auto">
+        <div className="md:hidden bg-white dark:bg-slate-900 border-b border-gray-200 dark:border-slate-800 shadow-lg max-h-[calc(100vh-4rem)] overflow-y-auto">
           <div className="px-4 py-4 space-y-1">
             {NAV_ITEMS.map((item) => {
               const hasPanel = Array.isArray(item.columns) && item.columns.length > 0;
@@ -266,7 +266,6 @@ export default function Navbar() {
 
             <hr className="border-gray-200 dark:border-slate-700 my-3" />
 
-            {/* Mobile Download Button */}
             <a
               href="/ai-cfo-app.apk"
               download
@@ -287,7 +286,7 @@ export default function Navbar() {
             <Link
               to="/register"
               onClick={handleMobileLinkClick}
-              className="block text-center text-white bg-primary-600 dark:bg-gold-500 dark:text-slate-900 rounded-lg px-4 py-3 font-medium"
+              className="block text-center text-white bg-primary-600 dark:bg-gold-500 dark:text-slate-900 rounded-lg px-4 py-3 font-medium shadow-sm"
             >
               Sign up free
             </Link>
