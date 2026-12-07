@@ -1,7 +1,7 @@
 // frontend/src/pages/Landing.jsx
-// v2.9.0 — Extracts Industries, adds HowItWorks. Preserves all SEO and logic.
+// v3.1.0 — Updates SEO meta tags and structured data to be multi-industry.
 
-import { useEffect } from 'react';
+import { useEffect, useState } from 'react';
 import { useLocation } from 'react-router-dom';
 import { Helmet } from 'react-helmet-async';
 
@@ -23,6 +23,9 @@ import PricingSection from '../components/Landing/PricingSection';
 
 const Landing = () => {
   const location = useLocation();
+  
+  // State for the multi-industry switcher
+  const [activeIndustry, setActiveIndustry] = useState('retail');
 
   // Homepage animations
   useEffect(() => {
@@ -70,8 +73,6 @@ const Landing = () => {
   }, []);
 
   // Homepage hash navigation.
-  // Handles navigation from other React Router pages as well as
-  // hash changes while already on the homepage.
   useEffect(() => {
     if (location.pathname !== '/' || !location.hash) return;
 
@@ -119,7 +120,7 @@ const Landing = () => {
                 "@id": "https://aicfotechnologies.com/#website",
                 "name": "AI CFO Enterprise",
                 "url": "https://aicfotechnologies.com/",
-                "description": "Official website of AI CFO Enterprise, a business management and financial analytics platform for African SMEs.",
+                "description": "Official website of AI CFO Enterprise, a business management and financial analytics platform for African organizations.",
                 "inLanguage": "en",
                 "publisher": {
                   "@id": "https://aicfotechnologies.com/#organization"
@@ -130,14 +131,14 @@ const Landing = () => {
                 "@id": "https://aicfotechnologies.com/#software",
                 "name": "AI CFO Enterprise",
                 "url": "https://aicfotechnologies.com/",
-                "description": "A business management and financial analytics platform that helps African SMEs track sales, inventory, expenses, debtors, cash flow, profits, and business performance.",
+                "description": "A business management and financial analytics platform that helps African organizations track revenue, inventory, expenses, receivables, cash flow, profits, and business performance.",
                 "applicationCategory": "BusinessApplication",
                 "operatingSystem": "Web browser",
                 "image": "https://aicfotechnologies.com/og-image.png?v=1",
                 "featureList": [
-                  "Sales and income tracking",
-                  "Inventory management",
-                  "Debtors and creditors management",
+                  "Revenue and income tracking",
+                  "Inventory and asset management",
+                  "Receivables and payables management",
                   "Business reports and financial analytics",
                   "Financial forecasting",
                   "AI-powered business insights"
@@ -150,11 +151,11 @@ const Landing = () => {
           })}
         </script>
 
-        <title>AI CFO Enterprise | Business Management & Financial Analytics for African SMEs</title>
+        <title>AI CFO Enterprise | Business Management & Financial Analytics for African Organizations</title>
 
         <meta
           name="description"
-          content="Manage your business with AI CFO Enterprise. Track sales, inventory, expenses, debtors, cash flow and profits. Get financial analytics and business insights in one platform built for African SMEs."
+          content="Manage your business with AI CFO Enterprise. Track revenue, inventory, expenses, receivables, cash flow and profits. Get financial analytics and business insights in one platform built for African organizations across Retail, Education, Consultancy, Construction, and NGOs."
         />
 
         <meta
@@ -184,7 +185,7 @@ const Landing = () => {
 
         <meta
           property="og:description"
-          content="Track sales, inventory, expenses, debtors, cash flow and business performance with AI CFO Enterprise."
+          content="Track revenue, inventory, expenses, receivables, cash flow and business performance with AI CFO Enterprise."
         />
 
         <meta
@@ -204,12 +205,12 @@ const Landing = () => {
 
         <meta
           name="twitter:title"
-          content="AI CFO Enterprise | Financial Intelligence for African SMEs"
+          content="AI CFO Enterprise | Financial Intelligence for African Organizations"
         />
 
         <meta
           name="twitter:description"
-          content="Manage sales, inventory, cash flow and business performance in one platform."
+          content="Manage revenue, inventory, cash flow and business performance in one platform."
         />
 
         <meta
@@ -222,10 +223,10 @@ const Landing = () => {
       <Navbar />
 
       {/* Hero */}
-      <Hero />
+      <Hero activeIndustry={activeIndustry} setActiveIndustry={setActiveIndustry} />
 
       {/* Product Showcase */}
-      <ProductShowcase />
+      <ProductShowcase activeIndustry={activeIndustry} />
 
       {/* Problem Statement */}
       <ProblemStatement />

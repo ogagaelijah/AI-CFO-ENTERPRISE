@@ -1,5 +1,5 @@
 // frontend/src/components/Landing/Features.jsx
-// v1.0.0 — Extraction and redesign. Groups capabilities into 3 logical buckets.
+// v1.1.1 — Finalizes industry-neutral copy, adds NGO-specific terms (pledges/donations).
 
 import { 
   Store, 
@@ -19,9 +19,9 @@ const CAPABILITY_GROUPS = [
     description: 'Run your day-to-day seamlessly.',
     icon: Store,
     features: [
-      { name: 'Sales & Income', icon: TrendingUp, desc: 'Record sales and monitor revenue.' },
-      { name: 'Inventory', icon: Package, desc: 'Track stock and purchase costs.' },
-      { name: 'Debtors & Creditors', icon: Users, desc: 'Know exactly who owes you.' },
+      { name: 'Revenue Streams', icon: TrendingUp, desc: 'Record income (Sales, Fees, Donations) and monitor revenue.' },
+      { name: 'Inventory, Supplies & Assets', icon: Package, desc: 'Track stock, assets, and purchase costs.' },
+      { name: 'Receivables & Payables', icon: Users, desc: 'Track invoices, fee balances, pledges, and know exactly who owes you.' },
     ]
   },
   {
