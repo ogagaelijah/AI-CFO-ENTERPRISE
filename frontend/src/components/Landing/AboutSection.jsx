@@ -1,7 +1,5 @@
-
- // frontend/src/components/Landing/AboutSection.jsx
-// v1.2.0 — Supports context-aware heading levels for SEO.
-//           Defaults to H2 on the homepage; dedicated About page uses H1.
+// frontend/src/components/Landing/AboutSection.jsx
+// v1.3.0 — Updates copy to reflect multi-industry capabilities (Retail, Education, etc.)
 
 import {
   BarChart3,
@@ -21,7 +19,7 @@ const PILLARS = [
   {
     Icon: ShieldAlert,
     title: 'See business risks earlier',
-    desc: 'Identify warning signs such as cash-flow pressure, shrinking margins and overdue customer payments before they become bigger problems.',
+    desc: 'Identify warning signs such as cash-flow pressure, shrinking margins and overdue payments (or unpaid fees/pledges) before they become bigger problems.',
   },
   {
     Icon: LineChart,
@@ -56,7 +54,7 @@ const AboutSection = ({ headingLevel = 'h2' }) => {
           </Heading>
 
           <p className="text-lg text-gray-600 dark:text-gray-300 max-w-3xl mx-auto">
-            Business management and financial analytics that help African SMEs
+            Business management and financial analytics that help African organizations
             understand their numbers, monitor performance and plan ahead.
           </p>
         </div>
@@ -69,10 +67,10 @@ const AboutSection = ({ headingLevel = 'h2' }) => {
               <span className="font-semibold text-gray-900 dark:text-white">
                 AI CFO ENTERPRISE
               </span>{' '}
-              brings essential business activities together. Track sales,
-              inventory, income, expenses, debtors and creditors in one
-              platform. Then turn that information into useful financial
-              reports, business performance insights and forecasts.
+              brings essential business activities together. Track revenue, expenses,
+              receivables, payables, resources and assets in one platform. Then turn
+              that information into useful financial reports, business performance
+              insights and forecasts.
             </p>
 
             <p>
@@ -88,9 +86,9 @@ const AboutSection = ({ headingLevel = 'h2' }) => {
             </p>
 
             <p>
-              Built for African SMEs, AI CFO Enterprise makes business
-              management and financial insights easier to access as your
-              business grows.
+              Built for African businesses, schools, agencies, and organizations,
+              AI CFO Enterprise makes business management and financial insights
+              easier to access as you grow.
             </p>
 
             <div className="pt-2">
