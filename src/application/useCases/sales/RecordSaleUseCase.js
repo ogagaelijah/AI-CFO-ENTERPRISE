@@ -1,7 +1,7 @@
 // src/application/useCases/sales/RecordSaleUseCase.js
-// v3.10.0-prod — Fixes COGS + stock reduction for multi-pack sales.
-//                Selling 1 Carton (multiplier 20) now deducts 20 base units
-//                and COGS = 20 × base_cost.
+// v3.11.1 — Adds UNIQUE constraint catch for race condition: if two syncs hit at same ms, second returns duplicate instead of 500.
+// v3.11.0 — Adds clientId idempotency check and passes to repository.
+// v3.10.0 — Fixes COGS + stock reduction for multi-pack sales.
 
 const Sale = require('../../../domain/entities/Sale');
 const { withTransaction } = require('../../../infrastructure/database/sqlite/connection');
@@ -29,13 +29,14 @@ class RecordSaleUseCase {
     }
 
     async execute({
+        clientId, // ★ NEW: The UUID from the frontend
         userId,
         businessId,
         itemName,
         quantity,
         unitPrice,
         customerName,
-        customerPhone = null, 
+        customerPhone = null,
         customerId = null,
         customerType = 'CUSTOMER',
         paymentStatus = 'UNPAID',
@@ -55,25 +56,56 @@ class RecordSaleUseCase {
         if (!userId) throw new Error('User ID is required');
         if (!businessId) throw new Error('Business ID is required');
 
-        let finalDueDate = null;
-        if (dueDays !== null && dueDays !== undefined) {
-            finalDueDate = new Date();
-            finalDueDate.setDate(finalDueDate.getDate() + Number(dueDays));
-        }
+        try {
+            // ★ IDEMPOTENCY GUARD — fast path, catches 99% of duplicates
+            if (clientId) {
+                const existingSale = await this.saleRepository.findByClientId(businessId, clientId);
+                if (existingSale) {
+                    return { success: true, sale: existingSale, isDuplicate: true };
+                }
+            }
 
-        if (items && items.length > 0) {
-            return this._executeMultiItem({
-                userId, businessId, items, customerName, customerPhone, customerId, customerType,
-                paymentStatus, amountPaid, saleDate, skipInventory, notes, finalDueDate,
+            let finalDueDate = null;
+            if (dueDays !== null && dueDays !== undefined) {
+                finalDueDate = new Date();
+                finalDueDate.setDate(finalDueDate.getDate() + Number(dueDays));
+            }
+
+            if (items && items.length > 0) {
+                return this._executeMultiItem({
+                    clientId, userId, businessId, items, customerName, customerPhone, customerId, customerType,
+                    paymentStatus, amountPaid, saleDate, skipInventory, notes, finalDueDate,
+                });
+            }
+
+            return this._executeSingleItem({
+                clientId, userId, businessId, itemName, quantity, unitPrice,
+                customerName, customerPhone, customerId, customerType, paymentStatus, amountPaid,
+                skipInventory, inventoryId, saleDate, notes,
+                unitMultiplier, soldUnit, finalDueDate,
             });
-        }
+        } catch (err) {
+            // ★ RACE CONDITION GUARD — slow path, catches the 1% where two syncs hit at the same ms
+            // Both passed the check above, both tried to insert, DB UNIQUE index (Migration 041) rejected the second.
+            // Instead of returning 500, re-check and return the sale that won the race.
+            const msg = err?.message || '';
+            const isUniqueViolation =
+                /UNIQUE constraint failed/i.test(msg) ||
+                /duplicate key/i.test(msg) ||
+                /already exists/i.test(msg) ||
+                err?.code === 'SQLITE_CONSTRAINT_UNIQUE' ||
+                err?.code === '23505'; // Postgres unique_violation
 
-        return this._executeSingleItem({
-            userId, businessId, itemName, quantity, unitPrice,
-            customerName, customerPhone, customerId, customerType, paymentStatus, amountPaid,
-            skipInventory, inventoryId, saleDate, notes,
-            unitMultiplier, soldUnit, finalDueDate,
-        });
+            if (clientId && isUniqueViolation) {
+                const existingSale = await this.saleRepository.findByClientId(businessId, clientId);
+                if (existingSale) {
+                    console.log(`[RecordSaleUseCase] Race detected for clientId ${clientId}. Returning existing sale.`);
+                    return { success: true, sale: existingSale, isDuplicate: true };
+                }
+            }
+
+            throw err;
+        }
     }
 
     async _sendSaleNotification({ businessId, cashierId, customerName, itemNames, totalRevenue, invoiceNo }) {
@@ -179,7 +211,7 @@ class RecordSaleUseCase {
         const created = await this.customerRepository.create(new Customer({
             businessId,
             name: customerName,
-            phone: customerPhone || null, 
+            phone: customerPhone || null,
             type: 'CUSTOMER',
         }));
         return { customerId: created.id, customerType: created.type || 'CUSTOMER' };
@@ -256,7 +288,7 @@ class RecordSaleUseCase {
                 user_id: userId,
                 business_id: businessId,
                 customer_name: customerName,
-                customer_phone: customerPhone || null, 
+                customer_phone: customerPhone || null,
                 customer_id: customerId || null,
                 total_owed: balanceRemaining,
                 balance_remaining: balanceRemaining,
@@ -271,6 +303,7 @@ class RecordSaleUseCase {
     }
 
     async _executeMultiItem({
+        clientId,
         userId, businessId, items, customerName, customerPhone, customerId, customerType,
         paymentStatus, amountPaid, saleDate, skipInventory, notes, finalDueDate,
     }) {
@@ -295,8 +328,8 @@ class RecordSaleUseCase {
                 const unitMultiplier = Number(raw.unitMultiplier) || 1;
                 const soldUnit = raw.soldUnit || 'Piece';
                 const qty = Number(raw.quantity) || 1;
-                const baseQty = qty * unitMultiplier; // ★ e.g. 1 carton × 20 = 20 base units
-                
+                const baseQty = qty * unitMultiplier;
+
                 const sellPrice = Number(raw.sellingPrice ?? raw.unitPrice) || 0;
                 let unitCost = 0;
                 let finalItemName = raw.name;
@@ -312,7 +345,6 @@ class RecordSaleUseCase {
                         finalItemName = item.item_name || raw.name;
                         unitCost = Number(item.cost_price) || 0;
 
-                        // Stock check — uses baseQty (already multiplied)
                         if (item.quantity < baseQty) {
                             throw new Error(
                                 `Insufficient stock for "${finalItemName}". ` +
@@ -322,7 +354,7 @@ class RecordSaleUseCase {
 
                         stockToReduce.push({
                             id: finalInventoryId,
-                            quantity: baseQty, // ★ Deducts 20 not 1
+                            quantity: baseQty,
                             unitCost,
                             quantityBefore: Number(item.quantity) || 0,
                             quantityAfter: (Number(item.quantity) || 0) - baseQty,
@@ -331,7 +363,7 @@ class RecordSaleUseCase {
                 }
 
                 const itemRevenue = qty * sellPrice;
-                const itemCogs = baseQty * unitCost; // ★ 20 × 2000 = 40,000
+                const itemCogs = baseQty * unitCost;
 
                 totalQuantity += qty;
                 totalRevenueValue += itemRevenue;
@@ -346,7 +378,7 @@ class RecordSaleUseCase {
                     sellingPrice: sellPrice,
                     inventoryId: finalInventoryId,
                     total: itemRevenue,
-                    cogs: itemCogs, // ★ Correct COGS
+                    cogs: itemCogs,
                     profit: itemRevenue - itemCogs,
                 });
             }
@@ -382,6 +414,7 @@ class RecordSaleUseCase {
 
             const saleData = sale.toJSON();
             const savedSale = await this.saleRepository.create({
+                client_id: clientId,
                 user_id: userId,
                 item_name: saleData.itemName,
                 quantity: saleData.quantity,
@@ -466,13 +499,14 @@ class RecordSaleUseCase {
     }
 
     async _executeSingleItem({
+        clientId,
         userId, businessId, itemName, quantity, unitPrice,
         customerName, customerPhone, customerId, customerType, paymentStatus, amountPaid,
         skipInventory, inventoryId, saleDate, notes,
         unitMultiplier = 1, soldUnit = 'Piece', finalDueDate,
     }) {
         const qty = Number(quantity);
-        const baseQty = qty * unitMultiplier; // ★ baseQty used for stock and COGS
+        const baseQty = qty * unitMultiplier;
         const unitPriceNum = Number(unitPrice);
 
         if (!qty || qty <= 0) throw new Error('Quantity must be greater than 0');
@@ -518,7 +552,7 @@ class RecordSaleUseCase {
                     quantityBefore = Number(inventoryItem.quantity) || 0;
                     quantityAfter = quantityBefore - baseQty;
 
-                    cogs = baseQty * unitCost; // ★ 20 × 2000 = 40,000
+                    cogs = baseQty * unitCost;
                     grossProfit = totalPrice - cogs;
                     marginPct = totalPrice > 0 ? (grossProfit / totalPrice) * 100 : 0;
                 }
@@ -558,11 +592,12 @@ class RecordSaleUseCase {
                 sellingPrice: unitPriceNum,
                 inventoryId: finalInventoryId,
                 total: totalPrice,
-                cogs, // ★ 40,000
-                profit: grossProfit, // ★ -5,000
+                cogs,
+                profit: grossProfit,
             }];
 
             const savedSale = await this.saleRepository.create({
+                client_id: clientId,
                 user_id: userId,
                 item_name: saleData.itemName,
                 quantity: saleData.quantity,
@@ -586,7 +621,7 @@ class RecordSaleUseCase {
             });
 
             if (!skipInventory && finalInventoryId && inventoryItem) {
-                await this.inventoryRepository.reduceStock(finalInventoryId, baseQty); // ★ Deducts 20
+                await this.inventoryRepository.reduceStock(finalInventoryId, baseQty);
                 await this._writeStockMovement({
                     businessId,
                     userId,

@@ -1,4 +1,6 @@
 // frontend/src/App.jsx
+// v3.3.1 — Adds getStoredToken guard so sync only runs when logged in, prevents 401 spam on public pages.
+// v3.3.0 — Adds offline sync listener (window online event + initial boot sync) for Phase C.
 // v3.2.1 — Adds ScrollToTop, removes hardcoded Google Client ID fallback.
 // v3.2.0 — Adds public Terms of Service and Privacy Policy pages.
 // v3.1.0 — Restricts /debtors route to non-Cashiers.
@@ -12,6 +14,10 @@ import { ThemeProvider } from './context/ThemeContext';
 import { AuthProvider } from './context/AuthContext';
 import { NotificationProvider } from './context/NotificationContext';
 import ProtectedRoute from './components/ProtectedRoute';
+
+// ★ NEW: Import the Sync Engine
+import { syncPendingData } from './services/syncService';
+import { getStoredToken } from './services/api';
 
 import Landing from './pages/Landing';
 import Register from './pages/Register';
@@ -101,6 +107,31 @@ function PageLoader() {
 
 function App() {
   const GOOGLE_CLIENT_ID = import.meta.env.VITE_GOOGLE_CLIENT_ID;
+
+  // ★ NEW: Offline Sync Engine Listeners
+  useEffect(() => {
+    const trySync = () => {
+      // Don't sync if logged out / on public pages — prevents 401 spam for anonymous visitors
+      if (!getStoredToken()) return;
+      syncPendingData();
+    };
+
+    // 1. Trigger a sync immediately on app boot (in case they made offline sales and closed the app)
+    trySync();
+
+    // 2. Trigger a sync every time the browser detects the internet has returned
+    const handleOnline = () => {
+      console.log('[App] Network connection restored. Triggering sync...');
+      trySync();
+    };
+
+    window.addEventListener('online', handleOnline);
+
+    // Cleanup the listener when the App unmounts
+    return () => {
+      window.removeEventListener('online', handleOnline);
+    };
+  }, []);
 
   return (
     <GoogleOAuthProvider clientId={GOOGLE_CLIENT_ID}>

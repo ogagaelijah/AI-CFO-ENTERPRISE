@@ -1,7 +1,9 @@
 // src/infrastructure/database/sqlite/repositories/SaleRepository.js
-// v3.4.0-prod — Adds countByDateRange for accurate report sales counts.
-// v3.3.0-prod — Adds pagination support: findByBusinessIdPaginated + countByBusinessId.
-// v3.2.0-prod — Postgres async. Added nextSaleNumber(businessId) for per-business numbering.
+// v3.5.1 — Fixes clientId camelCase fallback in create(), makes client_id immutable in update().
+// v3.5.0 — Adds client_id support for offline idempotency.
+// v3.4.0 — Adds countByDateRange for accurate report sales counts.
+// v3.3.0 — Adds pagination support: findByBusinessIdPaginated + countByBusinessId.
+// v3.2.0 — Postgres async. Added nextSaleNumber(businessId) for per-business numbering.
 
 const BaseRepository = require('./BaseRepository');
 
@@ -41,8 +43,8 @@ class SaleRepository extends BaseRepository {
                 customer_name, customer_id, customer_type, business_id,
                 payment_status, amount_paid, balance_remaining, sale_date,
                 unit_cost, cogs, gross_profit, margin_percentage,
-                items, invoice_no, notes
-            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20)
+                items, invoice_no, notes, client_id
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21)
             RETURNING id`,
             [
                 saleData.userId ?? saleData.user_id ?? null,
@@ -65,6 +67,7 @@ class SaleRepository extends BaseRepository {
                 saleData.items ? JSON.stringify(saleData.items) : null,
                 saleData.invoice_no ?? saleData.invoiceNo ?? null,
                 saleData.notes || null,
+                saleData.client_id ?? saleData.clientId ?? null,
             ]
         );
         return this.findById(result.rows[0].id);
@@ -72,6 +75,15 @@ class SaleRepository extends BaseRepository {
 
     async findById(id) {
         const result = await this._query('SELECT * FROM sales WHERE id = $1', [id]);
+        return this._hydrate(result.rows[0] || null);
+    }
+
+    async findByClientId(businessId, clientId) {
+        if (!clientId) return null;
+        const result = await this._query(
+            'SELECT * FROM sales WHERE business_id = $1 AND client_id = $2',
+            [businessId, clientId]
+        );
         return this._hydrate(result.rows[0] || null);
     }
 
@@ -83,14 +95,6 @@ class SaleRepository extends BaseRepository {
         return result.rows.map(row => this._hydrate(row));
     }
 
-    /**
-     * Paginated fetch for a business.
-     * Uses idx_sales_business_date composite index (business_id, sale_date).
-     *
-     * @param {number|string} businessId
-     * @param {{ limit: number, offset: number }} params
-     * @returns {Promise<Array>}
-     */
     async findByBusinessIdPaginated(businessId, { limit, offset }) {
         const result = await this._query(
             `SELECT * FROM sales
@@ -102,13 +106,6 @@ class SaleRepository extends BaseRepository {
         return result.rows.map(row => this._hydrate(row));
     }
 
-    /**
-     * Total count for pagination metadata.
-     * Uses idx_sales_business_date — index-only scan.
-     *
-     * @param {number|string} businessId
-     * @returns {Promise<number>}
-     */
     async countByBusinessId(businessId) {
         const result = await this._query(
             'SELECT COUNT(*)::int AS count FROM sales WHERE business_id = $1',
@@ -137,7 +134,6 @@ class SaleRepository extends BaseRepository {
         return result.rows.map(row => this._hydrate(row));
     }
 
-    // ★ NEW: Fast count without fetching rows
     async countByDateRange(businessId, startDate, endDate) {
         const result = await this._query(
             `SELECT COUNT(*)::int AS count FROM sales
@@ -188,11 +184,6 @@ class SaleRepository extends BaseRepository {
         return result.rows.map(row => this._hydrate(row));
     }
 
-    /**
-     * Per-business sequential invoice number for sales.
-     * Format: SALE-0001, SALE-0002, ...
-     * Atomic within a transaction (query max → +1 → format).
-     */
     async nextSaleNumber(businessId) {
         const result = await this._query(
             `SELECT invoice_no

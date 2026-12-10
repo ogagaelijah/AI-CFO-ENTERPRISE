@@ -1,0 +1,99 @@
+Here is the detailed, standalone project document for the Offline-First Web Architecture. 
+
+You can save this as `AI CFO - Offline-First Web Architecture Master Plan.md` in your project repository. It is structured so that anyone (or any AI) can pick it up and execute it from where we left off, strictly following the rules.
+
+---
+
+# AI CFO TECHNOLOGIES
+## Project Document: Offline-First Web Architecture (PWA + Local DB)
+
+**Project:** AI CFO ENTERPRISE – Offline-First Web Integration
+**Current State:** The web app is a standard React (Vite) application requiring an active internet connection to load.
+**Target State:** A fully installable Progressive Web App (PWA) equipped with a local IndexedDB storage engine (via Dexie.js), capable of loading the UI offline and queuing data for future background syncing.
+**Out of Scope:** The POS Interface. (POS will be built *after* this offline foundation is 100% functional and pushed to production).
+
+---
+
+# 1. RULES OF ENGAGEMENT (STRICTLY ENFORCED)
+1. **No Code Without Approval:** Do not write, generate, or output code until explicitly approved for that specific file.
+2. **Inspect First:** Before updating *any* existing file, the current file contents must be provided and reviewed.
+3. **Preserve Logic:** All existing routing, Helmet JSON-LD, Pricing API logic, and CTAs (`/register`, `/login`, `.apk`) must remain 100% untouched and intact.
+4. **One Phase at a Time:** Do not move to Phase 2 until Phase 1 is fully approved and tested on staging.
+5. **No Backend Changes (Yet):** This project is strictly frontend-focused. We are preparing the local storage engine, but not yet altering how the backend receives data.
+
+---
+
+# 2. ARCHITECTURE OVERVIEW
+
+To make the app truly "Offline-First," we need two distinct layers working together:
+
+*   **Layer 1: The PWA App Shell (The Face):** Using `vite-plugin-pwa`, the browser will cache the HTML, CSS, JavaScript, and images. If the internet drops, the app still loads instantly without showing the browser's "No Internet" dinosaur.
+*   **Layer 2: The Local Storage Engine (The Brain):** Using `Dexie.js` (a wrapper for IndexedDB), we will create a local database on the user's device. This ensures that when we build the POS later, data can be saved locally when offline, and synced to the cloud when the connection returns.
+
+---
+
+# 3. FILE MANIFEST
+
+### Files to be INSPECTED (Read-Only)
+*   `frontend/package.json` (To check current dependencies and build scripts)
+*   `frontend/vite.config.js` (To safely inject the PWA plugin)
+*   `frontend/index.html` (To add the manifest link and meta tags)
+
+### Files to be INSTALLED
+*   `vite-plugin-pwa` (Generates the Service Worker and Manifest)
+*   `dexie` (A robust wrapper for IndexedDB)
+*   `dexie-react-hooks` (Optional, for easily reading local DB data in React components)
+
+### Files to be CREATED
+*   `frontend/public/pwa-192x192.png` (App Icon)
+*   `frontend/public/pwa-512x512.png` (App Icon)
+*   `frontend/public/manifest.json` (PWA configuration)
+*   `frontend/src/db/localDB.js` (The Dexie database schema and initialization)
+
+### Files to be UPDATED
+*   `frontend/vite.config.js` (To register the PWA plugin and configure caching)
+*   `frontend/index.html` (To link the manifest and set mobile theme colors)
+
+---
+
+# 4. PHASED IMPLEMENTATION PLAN
+
+## PHASE A — The PWA App Shell (Installable & Loads Offline)
+**Objective:** Make the app installable to a home screen and ensure the UI loads perfectly without an internet connection.
+
+*   **Step A.1:** Inspect `package.json`, `vite.config.js`, and `index.html`.
+*   **Step A.2:** Install `vite-plugin-pwa`.
+*   **Step A.3:** Create the `manifest.json` and add the app icons to the `public` folder.
+*   **Step A.4:** Update `vite.config.js` to register the plugin and configure the cache strategy for images and fonts.
+*   **Step A.5:** Update `index.html` to link the manifest.
+*   **Step A.6:** Push to staging. Test by loading the site, then turning off the internet and refreshing the page. The UI should still load.
+
+## PHASE B — The Local Storage Engine (The Database)
+**Objective:** Initialize the IndexedDB engine so the app has a place to store data locally when offline. (This sets the foundation for the POS).
+
+*   **Step B.1:** Install `dexie`.
+*   **Step B.2:** Create `frontend/src/db/localDB.js`. This will define the tables (e.g., `pendingSales`, `pendingExpenses`, `offlineCustomers`). 
+*   **Step B.3:** Initialize this database in your main app entry point (e.g., `main.jsx` or `App.jsx`) to ensure it boots up when the app loads.
+*   **Step B.4:** Push to staging. Verify the DB initializes correctly in the browser's Application tab (under IndexedDB).
+
+## PHASE C — The Sync Engine Foundation (The Bridge)
+**Objective:** Prepare the logic that will eventually push local data to the cloud when the internet returns. *(Note: We are building the logic, but not attaching it to a UI yet).*
+
+*   **Step C.1:** Create `frontend/src/services/syncService.js`.
+*   **Step C.2:** Build the core function: `syncPendingData()`. This function will check the browser's `navigator.onLine` status. If online, it will query Dexie for unsynced data and (eventually) push it to Supabase.
+*   **Step C.3:** Add an event listener in `App.jsx` or a hook to listen for the `window.addEventListener('online', ...)` event, triggering the sync service when the connection returns.
+*   **Step C.4:** Push to staging. 
+
+---
+
+# 5. WHAT HAPPENS AFTER THIS?
+Once Phases A, B, and C are live and stable in production, we will officially begin the **POS Integration (Phase 6 from the previous doc)**.
+
+Because we will have done this offline foundation properly:
+1. The POS will be built using the `localDB.js` we create here.
+2. A cashier will be able to process sales completely offline.
+3. The moment the internet returns, the `syncService.js` we build here will silently push the POS data to the cloud.
+
+---
+
+*This document serves as the definitive roadmap for the Offline-First Web Integration. To begin, we must execute Phase A, Step A.1 (Inspect the 3 frontend configuration files).*

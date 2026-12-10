@@ -1,5 +1,7 @@
 // src/interfaces/http/routes/salesRoutes.js
-// v2.5.0-prod — Accepts customerPhone from mobile payload.
+// v3.0.1 — Fixes success shape (unwrap result.sale), UUID-aware GET /:id, clientId fallback, safe error check.
+// v3.0.0 — Translates Use Case errors into HTTP 409/200/500 for offline sync.
+// v2.5.0 — Accepts customerPhone from mobile payload.
 
 const express = require('express');
 const router = express.Router();
@@ -99,12 +101,15 @@ router.post(
                 return res.status(400).json({ success: false, message: 'Business context missing' });
             }
 
+            // ★ FIXED: Accept id / clientId / client_id from any client (web, mobile, offline sync)
+            const clientId = req.body.id ?? req.body.clientId ?? req.body.client_id ?? null;
+
             const {
                 itemName,
                 quantity,
                 unitPrice,
                 customerName,
-                customerPhone = null, // ★ NEW
+                customerPhone = null,
                 customerId = null,
                 customerType = 'CUSTOMER',
                 paymentStatus = 'UNPAID',
@@ -121,13 +126,14 @@ router.post(
             } = req.body;
 
             const result = await recordSaleUseCase.execute({
+                clientId,
                 userId,
                 businessId,
                 itemName,
                 quantity: quantity || (items.length > 0 ? items[0]?.quantity : 0),
                 unitPrice: unitPrice || (items.length > 0 ? items[0]?.sellingPrice : 0),
                 customerName,
-                customerPhone, // ★ NEW
+                customerPhone,
                 customerId,
                 customerType,
                 paymentStatus,
@@ -143,19 +149,38 @@ router.post(
                 dueDays,
             });
 
+            if (result.isDuplicate) {
+                return res.status(200).json({
+                    success: true,
+                    message: 'Sale already recorded (idempotent sync).',
+                    data: { sale: result.sale },
+                });
+            }
+
             const allSales = await saleRepo.findByBusinessId(businessId);
 
             res.status(201).json({
                 success: true,
                 message: 'Sale recorded successfully',
                 data: {
-                    sale: result,
+                    // ★ FIXED: Unwrap result.sale so success shape matches duplicate shape
+                    sale: result.sale || result,
                     allSales,
                     count: allSales.length,
                 },
             });
         } catch (error) {
             console.error('[salesRoutes] POST error:', error.message);
+
+            // ★ FIXED: Safe ?. check — won't crash if error.message is undefined
+            if (error.message?.includes('Insufficient stock') || error.message?.includes('out of stock')) {
+                return res.status(409).json({
+                    success: false,
+                    message: error.message,
+                    errorCode: 'INSUFFICIENT_STOCK'
+                });
+            }
+
             res.status(500).json({
                 success: false,
                 message: error.message || 'Failed to record sale',
@@ -172,12 +197,12 @@ router.get('/:id', async (req, res) => {
         const { id } = req.params;
         const businessId = req.user.businessId;
 
-        const saleId = parseInt(id);
-        if (isNaN(saleId)) {
-            return res.status(400).json({ success: false, message: 'Invalid sale ID' });
-        }
+        // ★ FIXED: UUID-aware lookup — UUID (contains '-') -> findByClientId, integer -> findById
+        const isUuid = typeof id === 'string' && id.includes('-');
+        const sale = isUuid
+            ? await saleRepo.findByClientId(businessId, id)
+            : await saleRepo.findById(id);
 
-        const sale = await saleRepo.findById(saleId);
         if (!sale) {
             return res.status(404).json({ success: false, message: 'Sale not found' });
         }
