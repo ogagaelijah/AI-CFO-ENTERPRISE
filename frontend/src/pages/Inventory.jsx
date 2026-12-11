@@ -1,4 +1,5 @@
 // frontend/src/pages/Inventory.jsx
+// v1.5.0-prod — Maps baseUnit to base_unit and passes packs array to backend.
 // v1.4.0-prod — Adds Cashier Read-Only permissions (hides Add/Edit/Delete).
 // v1.3.0-prod — Fixes page size selector (25, 50, etc.) and preserves logic.
 
@@ -31,7 +32,6 @@ const Inventory = () => {
   const { user } = useAuth();
   const [searchParams, setSearchParams] = useSearchParams();
 
-  // ★ NEW: Check if user can edit
   const canEdit = user?.role !== 'CASHIER';
 
   const urlSearch = searchParams.get('search') || '';
@@ -53,12 +53,10 @@ const Inventory = () => {
       );
     }, 300);
     return () => clearTimeout(t);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [searchInput]);
 
   useEffect(() => {
     if (urlSearch !== searchInput) setSearchInput(urlSearch);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [urlSearch]);
 
   const hookParams = useMemo(
@@ -95,7 +93,18 @@ const Inventory = () => {
 
   const handleAddStock = async (data) => {
     try {
-      const response = await api.post('/inventory', { ...data, userId: user?.id });
+      // ★ FIXED: Map frontend baseUnit to backend base_unit, and pass packs array
+      const payload = {
+        itemName: data.itemName,
+        base_unit: data.baseUnit, // Map to backend snake_case
+        quantity: data.quantity,
+        cost_price: data.costPrice,
+        selling_price: data.sellingPrice,
+        packs: data.packs || [], // Pass packs array to backend
+        userId: user?.id,
+      };
+
+      const response = await api.post('/inventory', payload);
       if (response.data?.success) {
         setShowAddModal(false);
         setSuccess('✅ Stock added successfully!');
@@ -213,7 +222,6 @@ const Inventory = () => {
             >
               <RefreshCw className="w-5 h-5" />
             </button>
-            {/* ★ NEW: Hide Add Stock for Cashiers */}
             {canEdit && (
               <button
                 onClick={() => setShowAddModal(true)}

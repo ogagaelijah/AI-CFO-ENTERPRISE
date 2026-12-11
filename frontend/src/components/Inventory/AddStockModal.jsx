@@ -1,5 +1,9 @@
 // frontend/src/components/Inventory/AddStockModal.jsx
-// v3.3.0-prod — Allows decimals in quantity and packs.
+// v3.4.1-prod — Fixes Base Unit dropdown for Pack/Carton scenarios.
+//               - Adds Pack, Box, Bottle, Crate. Splits Piece / Roll cleanly.
+//               - Label: "Base Unit (unit stock is counted in)" — not "smallest".
+//               - Adds pack validation: name required, multiplier > 0, no duplicate pack names, no pack == base unit.
+//               - Allows decimals in quantity and packs.
 
 import { useState } from 'react';
 import { X, Plus, Trash2 } from 'lucide-react';
@@ -16,7 +20,7 @@ const AddStockModal = ({ isOpen, onClose, onSubmit }) => {
     quantity: '',
     costPrice: '',
     sellingPrice: '',
-    packs: [], 
+    packs: [],
   });
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
@@ -70,7 +74,37 @@ const AddStockModal = ({ isOpen, onClose, onSubmit }) => {
       setError('Selling price cannot be negative');
       return;
     }
-    
+
+    // ★ FIXED v3.4.1: Validate packs before submit — prevents 0 / negative / duplicate packs.
+    const seen = new Set();
+    for (const p of formData.packs) {
+      const name = String(p.packName || '').trim();
+      const mult = parseFloat(p.multiplier);
+      if (p.packName || p.multiplier || p.sellingPrice) {
+        if (!name) {
+          setError('Each pack must have a name');
+          return;
+        }
+        if (!Number.isFinite(mult) || mult <= 0) {
+          setError(`Pack "${name}" must have a multiplier greater than 0`);
+          return;
+        }
+        if (name.toLowerCase() === String(formData.baseUnit).toLowerCase()) {
+          setError(`Pack "${name}" cannot be the same as base unit "${formData.baseUnit}"`);
+          return;
+        }
+        if (seen.has(name.toLowerCase())) {
+          setError(`Duplicate pack name "${name}"`);
+          return;
+        }
+        seen.add(name.toLowerCase());
+        if (p.sellingPrice !== '' && p.sellingPrice !== null && parseFloat(p.sellingPrice) < 0) {
+          setError(`Pack "${name}" selling price cannot be negative`);
+          return;
+        }
+      }
+    }
+
     setLoading(true);
     setError('');
     try {
@@ -83,13 +117,13 @@ const AddStockModal = ({ isOpen, onClose, onSubmit }) => {
         packs: formData.packs
           .filter(p => p.packName && p.multiplier)
           .map(p => ({
-            packName: p.packName,
+            packName: String(p.packName).trim(),
             multiplier: parseFloat(p.multiplier),
             sellingPrice: parseFloat(p.sellingPrice) || 0
           }))
       };
       await onSubmit(payload);
-      
+
       setFormData({ itemName: '', baseUnit: 'Piece', quantity: '', costPrice: '', sellingPrice: '', packs: [] });
       setStep(1);
     } catch (err) {
@@ -126,19 +160,26 @@ const AddStockModal = ({ isOpen, onClose, onSubmit }) => {
             </div>
             <div>
               <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">
-                Base Unit (Smallest unit) <span className="text-red-500">*</span>
+                Base Unit (unit stock is counted in) <span className="text-red-500">*</span>
               </label>
               <select
                 value={formData.baseUnit}
                 onChange={(e) => setFormData({ ...formData, baseUnit: e.target.value })}
                 className="w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 text-gray-900 dark:text-white focus:ring-2 focus:ring-primary-500 focus:border-transparent"
               >
-                <option value="Piece">Piece / Roll</option>
+                <option value="Piece">Piece</option>
+                <option value="Roll">Roll</option>
                 <option value="Kg">Kilogram (Kg)</option>
-                <option value="Bag">Bag</option>
                 <option value="Litre">Litre</option>
                 <option value="Sachet">Sachet</option>
+                <option value="Pack">Pack</option>
+                <option value="Carton">Carton</option>
+                <option value="Bag">Bag</option>
+                <option value="Box">Box</option>
+                <option value="Bottle">Bottle</option>
+                <option value="Crate">Crate</option>
               </select>
+              <p className="text-xs text-gray-500 mt-1">Choose what you count as 1 unit in your stock. E.g. Noodles = Carton, Fabric = Roll, Milk = Pack, Biscuits = Piece, Rice = Kg.</p>
             </div>
           </div>
         );
@@ -155,10 +196,10 @@ const AddStockModal = ({ isOpen, onClose, onSubmit }) => {
                 onChange={(e) => setFormData({ ...formData, quantity: e.target.value })}
                 className="w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 text-gray-900 dark:text-white focus:ring-2 focus:ring-primary-500 focus:border-transparent"
                 min="0"
-                step="any" // ★ ALLOWS DECIMALS
+                step="any"
                 placeholder="e.g. 100.5"
               />
-              <p className="text-xs text-gray-500 mt-1">How many individual pieces/rolls do you have in total?</p>
+              <p className="text-xs text-gray-500 mt-1">How many {formData.baseUnit}s do you have in total?</p>
             </div>
           </div>
         );
@@ -208,12 +249,12 @@ const AddStockModal = ({ isOpen, onClose, onSubmit }) => {
                 step="any"
                 placeholder="0.00"
               />
-              <p className="text-xs text-gray-500 mt-1">This is the price for 1 {formData.baseUnit} (e.g., 1 Roll).</p>
+              <p className="text-xs text-gray-500 mt-1">This is the price for 1 {formData.baseUnit}.</p>
             </div>
 
             <div className="border-t border-gray-200 dark:border-gray-700 pt-4 mt-4">
               <p className="text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">Wholesale Packs (Optional)</p>
-              <p className="text-xs text-gray-500 mb-3">e.g. Carton, Half Carton, Quarter Carton</p>
+              <p className="text-xs text-gray-500 mb-3">e.g. Carton, Half Carton, Quarter Carton — multiplier is how many base units are in 1 pack. Half = 0.5, Quarter = 0.25.</p>
 
               {formData.packs.map((pack, index) => (
                 <div key={index} className="flex gap-2 mb-2 items-start bg-gray-50 dark:bg-slate-700 p-2 rounded-lg border border-gray-200 dark:border-slate-600">
@@ -233,7 +274,7 @@ const AddStockModal = ({ isOpen, onClose, onSubmit }) => {
                       value={pack.multiplier}
                       onChange={(e) => handlePackChange(index, 'multiplier', e.target.value)}
                       className="w-full px-2 py-1.5 text-sm border rounded dark:bg-slate-800 dark:border-slate-600 dark:text-white"
-                      step="any" // ★ ALLOWS DECIMALS
+                      step="any"
                     />
                   </div>
                   <div className="w-24">

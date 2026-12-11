@@ -1,8 +1,16 @@
 // src/application/useCases/purchases/RecordPurchaseUseCase.js
+// v3.4.1-prod — FIX: parseFloat + round3 for quantities (0.5 Carton now works, parseInt broke it).
+//               FIX: Normalize names (trim + collapse spaces) for inventory + supplier dedupe.
+//               Preserves v3.4.0 transactional logic, no silent failures.
 // v3.4.0-prod — Postgres transactional (via withTransaction + AsyncLocalStorage).
-// No silent failures. All writes atomic.
 
 const { withTransaction } = require('../../../infrastructure/database/sqlite/connection');
+
+const round3 = (n) => Math.round((Number(n) || 0 + Number.EPSILON) * 1000) / 1000;
+const round2 = (n) => Math.round((Number(n) || 0 + Number.EPSILON) * 100) / 100;
+
+// ★ Normalize: 'nooDles' → 'Noodles', '  noodles ' → 'Noodles', 'Noo  dles' → 'Noo Dles'
+const normalizeName = (n) => String(n || '').trim().replace(/\s+/g, ' ');
 
 class RecordPurchaseUseCase {
     constructor({
@@ -49,23 +57,19 @@ class RecordPurchaseUseCase {
         if (!userId) throw new Error('User ID is required');
         if (!businessId) throw new Error('Business ID is required');
 
-        // ────── 1. Validate + normalize (pure, no DB) ──────
         const processedItems = this._processItems({ items, itemName, quantity, unitCost });
         const { totalPurchaseCost, totalQuantity } = this._sumItems(processedItems);
         const finalTotalCost = totalCost || totalPurchaseCost;
         const balanceRemaining = this._computeBalance(paymentStatus, finalTotalCost, amountPaid);
         const purchaseDateObj = purchaseDate instanceof Date ? purchaseDate : new Date(purchaseDate);
 
-        // ────── 2. Execute everything inside ONE Postgres transaction ──────
         return withTransaction(async () => {
-            // 2a. Supplier find-or-create
             const supplier = await this._findOrCreateSupplier({
                 businessId, supplierName, supplierPhone, supplierEmail,
             });
             const finalSupplierId = supplier ? supplier.id : null;
             const finalSupplierName = supplier ? supplier.name : (supplierName || 'Unknown Supplier');
 
-            // 2b. Purchase record
             const itemNames = processedItems.map(i => i.name).join(', ');
             const purchase = await this.purchaseRepository.create({
                 user_id: userId,
@@ -74,7 +78,7 @@ class RecordPurchaseUseCase {
                 supplier_name: finalSupplierName,
                 item_name: itemNames,
                 quantity: totalQuantity,
-                unit_cost: totalQuantity > 0 ? totalPurchaseCost / totalQuantity : 0,
+                unit_cost: totalQuantity > 0 ? round2(totalPurchaseCost / totalQuantity) : 0,
                 total_cost: finalTotalCost,
                 payment_status: paymentStatus,
                 amount_paid: paymentStatus === 'PAID' ? finalTotalCost : (amountPaid || 0),
@@ -85,7 +89,6 @@ class RecordPurchaseUseCase {
                 notes: notes || '',
             });
 
-            // 2c. Supplier metadata
             if (finalSupplierId) {
                 const existingSupplier = await this.supplierRepository.findById(finalSupplierId);
                 if (existingSupplier) {
@@ -101,7 +104,6 @@ class RecordPurchaseUseCase {
                 }
             }
 
-            // 2d. Payment record
             if (this.paymentRepository && (paymentStatus === 'PAID' || paymentStatus === 'PARTIAL')) {
                 const paidAmount = amountPaid || (paymentStatus === 'PAID' ? finalTotalCost : 0);
                 if (paidAmount > 0) {
@@ -119,7 +121,6 @@ class RecordPurchaseUseCase {
                 }
             }
 
-            // 2e. Inventory + ledger
             const inventoryUpdates = [];
             for (const item of processedItems) {
                 const update = await this._applyInventoryAndLedger({
@@ -128,7 +129,6 @@ class RecordPurchaseUseCase {
                 inventoryUpdates.push(update);
             }
 
-            // 2f. Creditor for UNPAID / PARTIAL
             let creditor = null;
             if (paymentStatus !== 'PAID' && balanceRemaining > 0) {
                 creditor = await this.creditorRepository.create({
@@ -162,23 +162,24 @@ class RecordPurchaseUseCase {
         });
     }
 
-    // ────── Pure helpers (no DB) ──────
-
     _processItems({ items, itemName, quantity, unitCost }) {
         if (items && items.length > 0) {
             return items.map(it => {
-                if (!it.name || !it.name.trim()) throw new Error('All items must have a name');
-                const qty = parseInt(it.quantity) || 1;
+                if (!it.name || !String(it.name).trim()) throw new Error('All items must have a name');
+                // ★ FIXED: parseFloat + round3, NOT parseInt. 0.5 Carton stays 0.5.
+                const qty = round3(parseFloat(it.quantity) || 0);
                 const cost = parseFloat(it.unitCost) || 0;
                 if (qty <= 0) throw new Error(`Quantity for "${it.name}" must be greater than 0`);
                 if (cost <= 0) throw new Error(`Unit cost for "${it.name}" must be greater than 0`);
-                return { name: it.name.trim(), quantity: qty, unitCost: cost };
+                return { name: normalizeName(it.name), quantity: qty, unitCost: cost };
             });
         }
         if (itemName) {
-            if (!quantity || quantity <= 0) throw new Error('Quantity must be greater than zero');
+            // ★ FIXED: parseFloat here too
+            const qty = round3(parseFloat(quantity) || 0);
+            if (!qty || qty <= 0) throw new Error('Quantity must be greater than zero');
             if (!unitCost || unitCost <= 0) throw new Error('Unit cost must be greater than zero');
-            return [{ name: itemName.trim(), quantity: parseInt(quantity), unitCost: parseFloat(unitCost) }];
+            return [{ name: normalizeName(itemName), quantity: qty, unitCost: parseFloat(unitCost) }];
         }
         throw new Error('At least one item is required');
     }
@@ -188,9 +189,9 @@ class RecordPurchaseUseCase {
         let totalQuantity = 0;
         for (const it of processedItems) {
             totalPurchaseCost += it.quantity * it.unitCost;
-            totalQuantity += it.quantity;
+            totalQuantity = round3(totalQuantity + it.quantity);
         }
-        return { totalPurchaseCost, totalQuantity };
+        return { totalPurchaseCost: round2(totalPurchaseCost), totalQuantity };
     }
 
     _computeBalance(paymentStatus, finalTotalCost, amountPaid) {
@@ -201,21 +202,23 @@ class RecordPurchaseUseCase {
 
     async _findOrCreateSupplier({ businessId, supplierName, supplierPhone, supplierEmail }) {
         if (!supplierName) return null;
+        const cleanName = normalizeName(supplierName);
 
         const existing = await this.supplierRepository.findByBusinessId(businessId, {
-            search: supplierName,
+            search: cleanName,
             limit: 10,
         });
 
         let supplier = null;
         if (existing && existing.length > 0) {
-            supplier = existing.find(s => s.name.toLowerCase() === supplierName.toLowerCase());
+            // ★ FIXED: trim + collapse spaces on both sides before compare
+            supplier = existing.find(s => normalizeName(s.name).toLowerCase() === cleanName.toLowerCase());
         }
 
         if (!supplier) {
             supplier = await this.supplierRepository.create({
                 businessId,
-                name: supplierName,
+                name: cleanName,
                 phone: supplierPhone || null,
                 email: supplierEmail || null,
             });
@@ -224,6 +227,8 @@ class RecordPurchaseUseCase {
     }
 
     async _applyInventoryAndLedger({ businessId, userId, item, purchaseId, notes, purchaseDateObj }) {
+        // ★ Inventory lookup is case + space insensitive via findByNameIgnoreCase
+        // Noodles / nooDles / 'noodles ' / 'Noo  dles' all resolve to same row after normalize
         const inventoryItemData = await this.inventoryRepository.findByNameIgnoreCase(businessId, item.name);
 
         let inventoryItemId;
@@ -247,16 +252,16 @@ class RecordPurchaseUseCase {
             newQuantity = item.quantity;
             newCostPrice = item.unitCost;
         } else {
-            previousQuantity = inventoryItemData.quantity || 0;
+            previousQuantity = Number(inventoryItemData.quantity) || 0;
             previousCostPrice = Number(inventoryItemData.cost_price) || 0;
 
             const totalCurrentValue = previousQuantity * previousCostPrice;
             const totalNewValue = item.quantity * item.unitCost;
-            const totalQty = previousQuantity + item.quantity;
+            const totalQty = round3(previousQuantity + item.quantity);
 
             newQuantity = totalQty;
             newCostPrice = totalQty > 0
-                ? (totalCurrentValue + totalNewValue) / totalQty
+                ? round2((totalCurrentValue + totalNewValue) / totalQty)
                 : item.unitCost;
 
             await this.inventoryRepository.update(inventoryItemData.id, {
@@ -274,7 +279,7 @@ class RecordPurchaseUseCase {
             movementType: 'IN',
             quantity: item.quantity,
             unitCost: item.unitCost,
-            totalCost: item.quantity * item.unitCost,
+            totalCost: round2(item.quantity * item.unitCost),
             quantityBefore: previousQuantity,
             quantityAfter: newQuantity,
             costPriceBefore: previousCostPrice,
@@ -298,7 +303,7 @@ class RecordPurchaseUseCase {
             previousCostPrice,
             newCostPrice,
             lastPurchaseCost: item.unitCost,
-            inventoryValue: newQuantity * newCostPrice,
+            inventoryValue: round2(newQuantity * newCostPrice),
         };
     }
 }

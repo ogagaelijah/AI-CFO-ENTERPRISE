@@ -1,8 +1,17 @@
 // src/infrastructure/database/sqlite/repositories/InventoryRepository.js
-// v2.6.0-prod — Forces Number() on all update fields to prevent string concatenation bugs.
-//               getSummary returns lowStockItems array.
+// v3.0.2-prod — Merges v2.6.1 fixes (reorder 0, per-item low stock, NaN guards) with the Truth Engine.
+//               Includes resolveSalePricing, findPacksByInventoryId, round2, round3.
 
 const BaseRepository = require('./BaseRepository');
+
+const round2 = (num) => Math.round((Number(num) || 0 + Number.EPSILON) * 100) / 100;
+const round3 = (num) => Math.round((Number(num) || 0 + Number.EPSILON) * 1000) / 1000;
+
+function toNumberOrThrow(value, field) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) throw new Error(`${field} must be a valid number`);
+  return n;
+}
 
 class InventoryRepository extends BaseRepository {
     constructor() {
@@ -10,6 +19,12 @@ class InventoryRepository extends BaseRepository {
     }
 
     async create(inventoryData) {
+        const quantity = toNumberOrThrow(inventoryData.quantity ?? 0, 'quantity');
+        const costPrice = toNumberOrThrow(inventoryData.cost_price ?? inventoryData.costPrice ?? 0, 'cost_price');
+        const sellingPrice = toNumberOrThrow(inventoryData.selling_price ?? inventoryData.sellingPrice ?? 0, 'selling_price');
+        const lastPurchaseCost = toNumberOrThrow(inventoryData.last_purchase_cost ?? inventoryData.lastPurchaseCost ?? costPrice, 'last_purchase_cost');
+        const reorderLevel = toNumberOrThrow(inventoryData.reorder_level ?? inventoryData.reorderLevel ?? 5, 'reorder_level');
+
         const result = await this._query(
             `INSERT INTO inventory (
                 user_id, business_id, item_name, quantity,
@@ -21,11 +36,11 @@ class InventoryRepository extends BaseRepository {
                 inventoryData.userId ?? inventoryData.user_id ?? null,
                 inventoryData.businessId ?? inventoryData.business_id ?? null,
                 String(inventoryData.item_name || inventoryData.itemName || '').trim().replace(/\b\w/g, c => c.toUpperCase()),
-                Number(inventoryData.quantity) || 0,
-                Number(inventoryData.cost_price || inventoryData.costPrice) || 0,
-                Number(inventoryData.selling_price || inventoryData.sellingPrice) || 0,
-                Number(inventoryData.last_purchase_cost || inventoryData.lastPurchaseCost) || 0,
-                Number(inventoryData.reorder_level || inventoryData.reorderLevel) || 5,
+                round3(quantity),
+                round2(costPrice),
+                round2(sellingPrice),
+                round2(lastPurchaseCost),
+                round3(reorderLevel),
                 inventoryData.base_unit || inventoryData.baseUnit || 'Piece',
             ]
         );
@@ -105,12 +120,22 @@ class InventoryRepository extends BaseRepository {
         return results.length > 0 ? results[0] : null;
     }
 
-    async findLowStock(businessId, threshold = 5) {
+    async findLowStock(businessId, threshold = null) {
+        if (threshold !== null && threshold !== undefined) {
+          const t = Number(threshold);
+          const result = await this._query(
+              `SELECT * FROM inventory
+               WHERE business_id = $1 AND quantity <= $2
+               ORDER BY quantity ASC`,
+              [businessId, t]
+          );
+          return result.rows;
+        }
         const result = await this._query(
             `SELECT * FROM inventory
-             WHERE business_id = $1 AND quantity <= $2
+             WHERE business_id = $1 AND quantity <= COALESCE(reorder_level, 5)
              ORDER BY quantity ASC`,
-            [businessId, threshold]
+            [businessId]
         );
         return result.rows;
     }
@@ -126,23 +151,23 @@ class InventoryRepository extends BaseRepository {
         }
         if (data.quantity !== undefined) {
             fields.push(`quantity = $${i++}`);
-            values.push(Number(data.quantity)); // ★ Force numeric
+            values.push(round3(toNumberOrThrow(data.quantity, 'quantity')));
         }
         if (data.cost_price !== undefined || data.costPrice !== undefined) {
             fields.push(`cost_price = $${i++}`);
-            values.push(Number(data.cost_price ?? data.costPrice) || 0); // ★ Force numeric
+            values.push(round2(toNumberOrThrow(data.cost_price ?? data.costPrice, 'cost_price')));
         }
         if (data.selling_price !== undefined || data.sellingPrice !== undefined) {
             fields.push(`selling_price = $${i++}`);
-            values.push(Number(data.selling_price ?? data.sellingPrice) || 0); // ★ Force numeric
+            values.push(round2(toNumberOrThrow(data.selling_price ?? data.sellingPrice, 'selling_price')));
         }
         if (data.last_purchase_cost !== undefined || data.lastPurchaseCost !== undefined) {
             fields.push(`last_purchase_cost = $${i++}`);
-            values.push(Number(data.last_purchase_cost ?? data.lastPurchaseCost) || 0); // ★ Force numeric
+            values.push(round2(toNumberOrThrow(data.last_purchase_cost ?? data.lastPurchaseCost, 'last_purchase_cost')));
         }
         if (data.reorder_level !== undefined || data.reorderLevel !== undefined) {
             fields.push(`reorder_level = $${i++}`);
-            values.push(Number(data.reorder_level ?? data.reorderLevel) || 5); // ★ Force numeric
+            values.push(round3(toNumberOrThrow(data.reorder_level ?? data.reorderLevel, 'reorder_level')));
         }
         if (data.businessId !== undefined || data.business_id !== undefined) {
             fields.push(`business_id = $${i++}`);
@@ -189,9 +214,9 @@ class InventoryRepository extends BaseRepository {
             : Number(unitCost);
 
         return this.update(inventoryId, {
-            quantity: totalQuantity,
-            cost_price: newCostPrice,
-            last_purchase_cost: Number(unitCost),
+            quantity: round3(totalQuantity),
+            cost_price: round2(newCostPrice),
+            last_purchase_cost: round2(Number(unitCost)),
         });
     }
 
@@ -199,7 +224,7 @@ class InventoryRepository extends BaseRepository {
         const item = await this.findById(inventoryId);
         if (!item) throw new Error('Inventory item not found');
         return this.update(inventoryId, {
-            quantity: (Number(item.quantity) || 0) + Number(quantity),
+            quantity: round3((Number(item.quantity) || 0) + Number(quantity)),
         });
     }
 
@@ -212,8 +237,78 @@ class InventoryRepository extends BaseRepository {
             );
         }
         return this.update(inventoryId, {
-            quantity: (Number(item.quantity) || 0) - Number(quantity),
+            quantity: round3((Number(item.quantity) || 0) - Number(quantity)),
         });
+    }
+
+    // =============================================
+    // ★ TRUTH ENGINE for Multi-Pack Sales
+    // =============================================
+    async resolveSalePricing(businessId, inventoryId, soldUnit) {
+        if (!businessId) throw new Error('Business ID is required for pricing');
+        if (!inventoryId) throw new Error('Inventory ID is required for pricing');
+
+        const result = await this._query(
+            'SELECT * FROM inventory WHERE id = $1 AND business_id = $2',
+            [inventoryId, businessId]
+        );
+        const item = result.rows[0];
+        if (!item) throw new Error('Inventory item not found');
+
+        const baseUnit = String(item.base_unit || 'Piece').trim();
+        const cleanSold = String(soldUnit || baseUnit).trim();
+
+        if (cleanSold.toLowerCase() === baseUnit.toLowerCase()) {
+            return {
+                item,
+                baseUnit,
+                soldUnit: baseUnit,
+                multiplier: 1,
+                costPerBase: Number(item.cost_price) || 0,
+                listPrice: Number(item.selling_price) || 0,
+            };
+        }
+
+        const packResult = await this._query(
+            'SELECT * FROM inventory_packs WHERE inventory_id = $1 AND LOWER(TRIM(pack_name)) = LOWER(TRIM($2))',
+            [inventoryId, cleanSold]
+        );
+        const pack = packResult.rows[0];
+
+        if (!pack) {
+            throw new Error(`Pack "${cleanSold}" not found for "${item.item_name}". Create it in Inventory first.`);
+        }
+
+        const multiplier = Number(pack.multiplier);
+        if (!Number.isFinite(multiplier) || multiplier <= 0) {
+            throw new Error(`Invalid pack multiplier for "${cleanSold}"`);
+        }
+
+        return {
+            item,
+            baseUnit,
+            soldUnit: pack.pack_name,
+            multiplier,
+            costPerBase: Number(item.cost_price) || 0,
+            listPrice: Number(pack.selling_price) || Number(item.selling_price) || 0,
+        };
+    }
+
+    async findPacksByInventoryId(inventoryId) {
+        const result = await this._query(
+            'SELECT * FROM inventory_packs WHERE inventory_id = $1 ORDER BY id ASC',
+            [inventoryId]
+        );
+        return result.rows;
+    }
+
+    async findPackByName(inventoryId, packName) {
+        if (!packName) return null;
+        const result = await this._query(
+            'SELECT * FROM inventory_packs WHERE inventory_id = $1 AND LOWER(TRIM(pack_name)) = LOWER(TRIM($2))',
+            [inventoryId, String(packName).trim()]
+        );
+        return result.rows[0] || null;
     }
 
     async getSummary(businessId) {

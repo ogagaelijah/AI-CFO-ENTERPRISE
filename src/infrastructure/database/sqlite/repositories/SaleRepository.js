@@ -1,4 +1,5 @@
 // src/infrastructure/database/sqlite/repositories/SaleRepository.js
+// v3.6.0 — Adds base_qty, sold_unit, unit_multiplier to create() and _hydrate() for multi-pack tracking.
 // v3.5.1 — Fixes clientId camelCase fallback in create(), makes client_id immutable in update().
 // v3.5.0 — Adds client_id support for offline idempotency.
 // v3.4.0 — Adds countByDateRange for accurate report sales counts.
@@ -24,6 +25,8 @@ class SaleRepository extends BaseRepository {
         }
         return {
             ...row,
+            // ★ FIXED v3.6.0: Force Number() on all decimal fields from Postgres NUMERIC
+            quantity: Number(row.quantity) || 0,
             total_price: Number(row.total_price) || 0,
             unit_price: Number(row.unit_price) || 0,
             unit_cost: Number(row.unit_cost) || 0,
@@ -32,19 +35,24 @@ class SaleRepository extends BaseRepository {
             margin_percentage: Number(row.margin_percentage) || 0,
             amount_paid: Number(row.amount_paid) || 0,
             balance_remaining: Number(row.balance_remaining) || 0,
+            // ★ NEW v3.6.0: Multi-pack fields
+            base_qty: Number(row.base_qty) || 0,
+            unit_multiplier: Number(row.unit_multiplier) || 1,
             items,
         };
     }
 
     async create(saleData) {
+        // ★ FIXED v3.6.0: Added base_qty, sold_unit, unit_multiplier to the INSERT
         const result = await this._query(
             `INSERT INTO sales (
                 user_id, item_name, quantity, unit_price, total_price,
                 customer_name, customer_id, customer_type, business_id,
                 payment_status, amount_paid, balance_remaining, sale_date,
                 unit_cost, cogs, gross_profit, margin_percentage,
-                items, invoice_no, notes, client_id
-            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21)
+                items, invoice_no, notes, client_id,
+                base_qty, sold_unit, unit_multiplier
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24)
             RETURNING id`,
             [
                 saleData.userId ?? saleData.user_id ?? null,
@@ -68,6 +76,10 @@ class SaleRepository extends BaseRepository {
                 saleData.invoice_no ?? saleData.invoiceNo ?? null,
                 saleData.notes || null,
                 saleData.client_id ?? saleData.clientId ?? null,
+                // ★ NEW v3.6.0: Multi-pack fields
+                saleData.base_qty ?? saleData.baseQty ?? 0,
+                saleData.sold_unit ?? saleData.soldUnit ?? 'Piece',
+                saleData.unit_multiplier ?? saleData.unitMultiplier ?? 1,
             ]
         );
         return this.findById(result.rows[0].id);
@@ -241,6 +253,7 @@ class SaleRepository extends BaseRepository {
             'amount_paid', 'balance_remaining', 'unit_cost',
             'cogs', 'gross_profit', 'margin_percentage',
             'invoice_no', 'notes', 'business_id', 'user_id',
+            // Note: base_qty, sold_unit, unit_multiplier, client_id are immutable after create
         ];
 
         for (const key of allowed) {

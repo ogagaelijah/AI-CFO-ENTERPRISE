@@ -1,4 +1,6 @@
 // src/infrastructure/database/sqlite/repositories/PurchaseRepository.js
+// v3.5.1-prod — Adds whitespace-collapse to _cleanName. 'Noo  dles' now = 'Noodles'.
+//               Preserves v3.5.0 pagination.
 // v3.5.0-prod — Adds pagination support.
 
 const BaseRepository = require('./BaseRepository');
@@ -8,10 +10,13 @@ class PurchaseRepository extends BaseRepository {
         super('purchases');
     }
 
+    // ★ FIXED: Collapse inner double spaces + trim + Title Case
+    // 'nooDles' → 'Noodles', '  noodles ' → 'Noodles', 'Noo  dles' → 'Noo Dles'
     _cleanName(str) {
         if (!str) return null;
         return String(str)
             .trim()
+            .replace(/\s+/g, ' ')
             .toLowerCase()
             .replace(/\b\w/g, c => c.toUpperCase());
     }
@@ -79,7 +84,6 @@ class PurchaseRepository extends BaseRepository {
         return result.rows.map(row => this._hydrate(row));
     }
 
-    // ★ NEW: Paginated fetch
     async findByBusinessIdPaginated(businessId, { limit, offset }) {
         const result = await this._query(
             `SELECT * FROM purchases
@@ -91,7 +95,6 @@ class PurchaseRepository extends BaseRepository {
         return result.rows.map(row => this._hydrate(row));
     }
 
-    // ★ NEW: Total count for pagination
     async countByBusinessId(businessId) {
         const result = await this._query(
             'SELECT COUNT(*)::int AS count FROM purchases WHERE business_id = $1',
@@ -123,7 +126,7 @@ class PurchaseRepository extends BaseRepository {
             `SELECT * FROM purchases
              WHERE business_id = $1 AND LOWER(supplier_name) LIKE LOWER($2)
              ORDER BY purchase_date DESC`,
-            [businessId, `%${String(supplierName || '').trim()}%`]
+            [businessId, `%${String(supplierName || '').trim().replace(/\s+/g, ' ')}%`]
         );
         return result.rows.map(row => this._hydrate(row));
     }
@@ -178,7 +181,6 @@ class PurchaseRepository extends BaseRepository {
     async getMonthlySummary(businessId, month, year) {
         const startDate = `${year}-${String(month).padStart(2, '0')}-01`;
         const endDate = `${year}-${String(month).padStart(2, '0')}-31`;
-
         const result = await this._query(
             `SELECT
                 COUNT(*)::int as total_purchases,

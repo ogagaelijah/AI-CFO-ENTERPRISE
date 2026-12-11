@@ -1,8 +1,11 @@
 // frontend/src/components/Sales/RecordSaleModal.jsx
-// v3.2.0-prod — Allows decimals in quantity inputs (only 3 lines changed).
+// v3.3.3-prod — Moves "+ Add Item" to bottom full-width button. Adds auto-scroll + focus.
+//               FIX v3.3.3: Auto-focus only on ADD, not on mount or on remove.
+//               FIX v3.3.3: Ref callback uses braces (React 19 cleanup fix) + scrollIntoView.
+//               Preserves all v3.3.1 logic (no frontend math, soldUnit defaults, negative price check).
 
-import { useState, useEffect } from 'react';
-import { X, Trash2, AlertTriangle } from 'lucide-react';
+import { useState, useEffect, useRef } from 'react';
+import { X, Trash2, AlertTriangle, Plus } from 'lucide-react';
 import api from '../../services/api';
 import { useWriteGuard } from '../../hooks/useWriteGuard';
 import ReadOnlyBanner from '../common/ReadOnlyBanner';
@@ -15,7 +18,7 @@ const RecordSaleModal = ({ isOpen, onClose, user, setConfirmData, setError }) =>
     customerPhone: '',
     paymentStatus: 'PAID',
     date: new Date().toISOString().split('T')[0],
-    dueDays: 3, 
+    dueDays: 3,
     items: [{ name: '', quantity: '', sellingPrice: '', costPrice: '', inventoryId: null, soldUnit: 'Piece', unitMultiplier: 1 }],
     notes: '',
     skipInventory: false,
@@ -24,16 +27,33 @@ const RecordSaleModal = ({ isOpen, onClose, user, setConfirmData, setError }) =>
   const [isLoadingInventory, setIsLoadingInventory] = useState(false);
   const [showInventoryWarning, setShowInventoryWarning] = useState(false);
 
+  // ★ v3.3.2: Refs for auto-scroll to the latest item row
+  const itemRefs = useRef([]);
+  // ★ FIXED v3.3.3: Track previous length so we only focus on ADD
+  const prevItemsLength = useRef(formData.items.length);
+
   useEffect(() => {
     if (isOpen) {
       fetchInventoryItems();
     }
   }, [isOpen]);
 
+  // ★ FIXED v3.3.3: Only focus + scroll when an item was ADDED, not on mount or on remove
+  useEffect(() => {
+    if (formData.items.length > prevItemsLength.current) {
+      const lastIndex = formData.items.length - 1;
+      const el = itemRefs.current[lastIndex];
+      if (el) {
+        el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        el.focus();
+      }
+    }
+    prevItemsLength.current = formData.items.length;
+  }, [formData.items.length]);
+
   const fetchInventoryItems = async () => {
     try {
       setIsLoadingInventory(true);
-      // Fetch all inventory items to ensure packs are available
       const response = await api.get('/inventory', {
         params: { userId: user?.id, limit: 1000 },
       });
@@ -60,12 +80,12 @@ const RecordSaleModal = ({ isOpen, onClose, user, setConfirmData, setError }) =>
 
     const inventoryItem = findInventoryItem(value);
     if (inventoryItem && !formData.skipInventory) {
-      // Auto-fill base price
+      const baseUnit = inventoryItem.base_unit || 'Piece';
       newItems[index].costPrice = String(inventoryItem.cost_price || '');
       newItems[index].sellingPrice = String(inventoryItem.selling_price || '');
       newItems[index].inventoryId = inventoryItem.id;
       newItems[index].stock = inventoryItem.quantity || 0;
-      newItems[index].soldUnit = 'Piece';
+      newItems[index].soldUnit = baseUnit;
       newItems[index].unitMultiplier = 1;
     } else if (!formData.skipInventory) {
       newItems[index].costPrice = '';
@@ -80,22 +100,21 @@ const RecordSaleModal = ({ isOpen, onClose, user, setConfirmData, setError }) =>
     setShowInventoryWarning(false);
   };
 
-  // ★ FIXED: Accepts 4 distinct arguments directly from the button click
   const handleUnitChange = (index, multiplier, unitName, packPrice) => {
     const newItems = [...formData.items];
     const inventoryItem = findInventoryItem(newItems[index].name);
-    
+
     if (!inventoryItem) return;
+
+    const baseUnit = inventoryItem.base_unit || 'Piece';
 
     newItems[index].unitMultiplier = Number(multiplier) || 1;
     newItems[index].soldUnit = unitName;
 
-    if (unitName !== 'Piece') {
-      // For packs, use the specific pack price
+    if (unitName !== baseUnit) {
       newItems[index].sellingPrice = String(packPrice || '');
       newItems[index].costPrice = String((inventoryItem.cost_price || 0) * (Number(multiplier) || 1));
     } else {
-      // For base unit, use base selling price
       newItems[index].sellingPrice = String(inventoryItem.selling_price || '');
       newItems[index].costPrice = String(inventoryItem.cost_price || '');
     }
@@ -161,7 +180,7 @@ const RecordSaleModal = ({ isOpen, onClose, user, setConfirmData, setError }) =>
         setError(`Quantity for "${item.name}" must be greater than 0`);
         return;
       }
-      if (!item.sellingPrice || parseFloat(item.sellingPrice) < 0) {
+      if (item.sellingPrice !== '' && item.sellingPrice !== null && item.sellingPrice !== undefined && parseFloat(item.sellingPrice) < 0) {
         setError(`Selling price for "${item.name}" cannot be negative`);
         return;
       }
@@ -185,11 +204,12 @@ const RecordSaleModal = ({ isOpen, onClose, user, setConfirmData, setError }) =>
     setConfirmData({
       ...formData,
       items: validItems.map(item => ({
-        ...item,
-        costPrice: parseFloat(item.costPrice) || 0,
-        sellingPrice: parseFloat(item.sellingPrice) || 0,
+        name: item.name,
         quantity: parseFloat(item.quantity) || 0,
-        unitMultiplier: item.unitMultiplier || 1,
+        sellingPrice: (item.sellingPrice === '' || item.sellingPrice === null || item.sellingPrice === undefined)
+            ? null
+            : parseFloat(item.sellingPrice),
+        inventoryId: item.inventoryId || null,
         soldUnit: item.soldUnit || 'Piece',
       })),
       totalCost,
@@ -318,15 +338,13 @@ const RecordSaleModal = ({ isOpen, onClose, user, setConfirmData, setError }) =>
           <div>
             <div className="flex items-center justify-between mb-2">
               <label className="block text-sm font-medium text-gray-700 dark:text-gray-300">Items *</label>
-              <button type="button" onClick={addItem} className="text-sm text-primary-600 dark:text-gold-400 hover:underline">
-                + Add Item
-              </button>
+              {/* ★ REMOVED top Add Item — moved to bottom */}
             </div>
 
             <div className="grid grid-cols-12 gap-2 mb-1 text-xs text-gray-500 dark:text-gray-400">
               <div className="col-span-4">Item & Pack</div>
               <div className="col-span-2 text-center">Qty</div>
-              <div className="col-span-2 text-center">Cost</div>
+              <div className="col-span-2 text-center">Cost (display)</div>
               <div className="col-span-2 text-center">Sell Price</div>
               <div className="col-span-1 text-center">Total</div>
               <div className="col-span-1"></div>
@@ -338,11 +356,13 @@ const RecordSaleModal = ({ isOpen, onClose, user, setConfirmData, setError }) =>
               const stockAvailable = inventoryItem?.quantity || 0;
               const requestedBaseStock = (parseFloat(item.quantity) || 0) * (item.unitMultiplier || 1);
               const isLowStock = stockAvailable > 0 && stockAvailable < requestedBaseStock;
+              const baseUnit = inventoryItem?.base_unit || 'Piece';
 
               return (
                 <div key={index} className="grid grid-cols-12 gap-2 mb-4 items-start bg-gray-50 dark:bg-slate-800/50 p-2 rounded-lg">
                   <div className="col-span-4 space-y-2">
                     <input
+                      ref={(el) => { itemRefs.current[index] = el; }}
                       type="text"
                       value={item.name}
                       onChange={(e) => handleItemNameChange(index, e.target.value)}
@@ -355,34 +375,33 @@ const RecordSaleModal = ({ isOpen, onClose, user, setConfirmData, setError }) =>
                         <option key={inv.id} value={inv.item_name} />
                       ))}
                     </datalist>
-                    
-                    {/* ★ PROMINENT PACK SELECTOR BUTTONS */}
+
                     {inventoryItem && (
                       <div className="flex flex-wrap gap-1 mt-1">
                         <button
                           type="button"
-                          onClick={() => handleUnitChange(index, 1, 'Piece', inventoryItem.selling_price)}
+                          onClick={() => handleUnitChange(index, 1, baseUnit, inventoryItem.selling_price)}
                           className={`px-2 py-1 text-xs rounded border transition ${
-                            item.soldUnit === 'Piece' 
-                              ? 'bg-primary-600 text-white border-primary-600 font-bold' 
+                            item.soldUnit === baseUnit
+                              ? 'bg-primary-600 text-white border-primary-600 font-bold'
                               : 'bg-white dark:bg-slate-700 text-gray-600 dark:text-gray-300 border-gray-300 dark:border-slate-600 hover:border-primary-400'
                           }`}
                         >
-                          1 {inventoryItem.base_unit || 'Piece'} (₦{(inventoryItem.selling_price || 0).toLocaleString()})
+                          1 {baseUnit} (₦{(inventoryItem.selling_price || 0).toLocaleString()})
                         </button>
-                        
+
                         {(inventoryItem.packs || []).map((p) => (
                           <button
                             key={p.id || p.pack_name}
                             type="button"
                             onClick={() => handleUnitChange(index, p.multiplier, p.pack_name, p.selling_price)}
                             className={`px-2 py-1 text-xs rounded border transition ${
-                              item.soldUnit === p.pack_name 
-                                ? 'bg-blue-600 text-white border-blue-600 font-bold' 
+                              item.soldUnit === p.pack_name
+                                ? 'bg-blue-600 text-white border-blue-600 font-bold'
                                 : 'bg-white dark:bg-slate-700 text-gray-600 dark:text-gray-300 border-gray-300 dark:border-slate-600 hover:border-blue-400'
                             }`}
                           >
-                            {p.pack_name} ({p.multiplier} {inventoryItem.base_unit}) - ₦{(p.selling_price || 0).toLocaleString()}
+                            {p.pack_name} ({p.multiplier} {baseUnit}) - ₦{(p.selling_price || 0).toLocaleString()}
                           </button>
                         ))}
                       </div>
@@ -440,22 +459,31 @@ const RecordSaleModal = ({ isOpen, onClose, user, setConfirmData, setError }) =>
               );
             })}
 
+            <button
+              type="button"
+              onClick={addItem}
+              className="w-full mb-4 py-2.5 flex items-center justify-center gap-2 border-2 border-dashed border-gray-300 dark:border-slate-600 rounded-lg text-sm font-medium text-gray-600 dark:text-gray-400 hover:border-primary-500 hover:text-primary-600 dark:hover:border-gold-400 dark:hover:text-gold-400 transition"
+            >
+              <Plus className="w-4 h-4" /> Add Another Item
+            </button>
+
             <div className="mt-3 p-3 bg-gray-50 dark:bg-slate-700 rounded-lg grid grid-cols-3 gap-4 text-sm">
               <div>
-                <p className="text-gray-500 dark:text-gray-400">Total Cost</p>
+                <p className="text-gray-500 dark:text-gray-400">Total Cost (estimate)</p>
                 <p className="font-bold text-gray-900 dark:text-white">₦{totalCost.toLocaleString()}</p>
               </div>
               <div>
-                <p className="text-gray-500 dark:text-gray-400">Total Revenue</p>
+                <p className="text-gray-500 dark:text-gray-400">Total Revenue (estimate)</p>
                 <p className="font-bold text-blue-600 dark:text-blue-400">₦{totalRevenue.toLocaleString()}</p>
               </div>
               <div>
-                <p className="text-gray-500 dark:text-gray-400">Total Profit</p>
+                <p className="text-gray-500 dark:text-gray-400">Total Profit (estimate)</p>
                 <p className={`font-bold ${totalProfit >= 0 ? 'text-green-600 dark:text-green-400' : 'text-red-600 dark:text-red-400'}`}>
                   ₦{totalProfit.toLocaleString()}
                 </p>
               </div>
             </div>
+            <p className="text-[11px] text-gray-400 mt-1">Estimates only — backend recalculates cost, totals and profit from Inventory.</p>
           </div>
 
           <div>

@@ -1,11 +1,17 @@
 // src/interfaces/http/routes/inventoryRoutes.js
-// v1.8.0-prod — Fixes PATCH /stock string concatenation bug.
-//               Allows decimals on all adjustments.
+// v1.9.1-prod — Routes PATCH /stock through AdjustStockUseCase to resolve soldUnit multipliers.
+//               FIX v1.9.1: POST/PUT accept BOTH camelCase (baseUnit/costPrice) AND snake_case (base_unit/cost_price) — Inventory.jsx v1.5.0 sends snake_case.
+//               FIX v1.9.1: POST/PUT coerce quantity/cost/selling to Number and validate finite + >= 0.
+//               FIX v1.9.1: POST/PUT validate packs: name, multiplier > 0, no duplicate, no pack == base unit, selling_price >= 0.
+//               FIX v1.9.1: GET /:id normalizes pack multiplier/selling_price to Number like attachPacks.
+// v1.9.0-prod — Routes PATCH /stock through AdjustStockUseCase to resolve soldUnit multipliers.
+// v1.8.0-prod — Fixes PATCH /stock string concatenation bug. Allows decimals.
 
 const express = require('express');
 const router = express.Router();
 const InventoryRepository = require('../../../infrastructure/database/sqlite/repositories/InventoryRepository');
 const InventoryMovementRepository = require('../../../infrastructure/database/sqlite/repositories/InventoryMovementRepository');
+const AdjustStockUseCase = require('../../../application/useCases/inventory/AdjustStockUseCase');
 const { query } = require('../../../infrastructure/database/sqlite/connection');
 const { authMiddleware } = require('../middleware/authMiddleware');
 const { requireRole } = require('../middleware/requireRole');
@@ -14,6 +20,11 @@ const { parsePagination, buildPaginationMeta } = require('../utils/pagination');
 
 const inventoryRepo = new InventoryRepository();
 const inventoryMovementRepo = new InventoryMovementRepository();
+
+const adjustStockUseCase = new AdjustStockUseCase({
+    inventoryRepository: inventoryRepo,
+    inventoryMovementRepository: inventoryMovementRepo,
+});
 
 router.use(authMiddleware);
 
@@ -40,6 +51,34 @@ async function writeMovementSafe(payload) {
     }
 }
 
+// ★ FIXED v1.9.1: Shared pack validation for POST + PUT. Backend is truth, frontend can be bypassed.
+function validatePacks(packs, baseUnit) {
+  if (!Array.isArray(packs)) return 'Packs must be an array';
+  const seen = new Set();
+  for (const p of packs) {
+    const name = String(p.packName ?? p.pack_name ?? '').trim();
+    const mult = Number(p.multiplier);
+    const price = Number(p.sellingPrice ?? p.selling_price ?? 0);
+    if (!name) return 'Each pack must have a name';
+    if (!Number.isFinite(mult) || mult <= 0) return `Pack "${name}" must have a multiplier greater than 0`;
+    if (name.toLowerCase() === String(baseUnit || '').toLowerCase()) return `Pack "${name}" cannot be the same as base unit "${baseUnit}"`;
+    if (seen.has(name.toLowerCase())) return `Duplicate pack name "${name}"`;
+    seen.add(name.toLowerCase());
+    if (!Number.isFinite(price) || price < 0) return `Pack "${name}" selling price cannot be negative`;
+  }
+  return null;
+}
+
+function normalizePackRow(pack) {
+  return {
+    id: pack.id,
+    inventory_id: pack.inventory_id,
+    pack_name: pack.pack_name,
+    multiplier: Number(pack.multiplier) || 1,
+    selling_price: Number(pack.selling_price) || 0,
+  };
+}
+
 async function attachPacks(items) {
     if (!Array.isArray(items) || items.length === 0) return items;
     const ids = items.map(i => i.id).filter(Boolean);
@@ -55,13 +94,7 @@ async function attachPacks(items) {
     for (const pack of packsResult.rows) {
         const key = String(pack.inventory_id);
         if (!packsByItem[key]) packsByItem[key] = [];
-        packsByItem[key].push({
-            id: pack.id,
-            inventory_id: pack.inventory_id,
-            pack_name: pack.pack_name,
-            multiplier: Number(pack.multiplier) || 1,
-            selling_price: Number(pack.selling_price) || 0,
-        });
+        packsByItem[key].push(normalizePackRow(pack));
     }
 
     return items.map(item => ({
@@ -183,7 +216,8 @@ router.get('/:id', async (req, res) => {
         }
 
         const packsResult = await query('SELECT * FROM inventory_packs WHERE inventory_id = $1', [id]);
-        item.packs = packsResult.rows || [];
+        // ★ FIXED v1.9.1: Normalize like attachPacks — was raw strings before.
+        item.packs = (packsResult.rows || []).map(normalizePackRow);
 
         res.json({ success: true, data: item });
 
@@ -197,22 +231,37 @@ router.post('/', requireRole(...WRITE_ROLES), invalidateAfterWrite, async (req, 
     try {
         const userId = req.user.id;
         const businessId = req.user.businessId;
-        const { itemName, quantity, costPrice, sellingPrice, reorderLevel = 5, baseUnit = 'Piece', packs = [] } = req.body;
+        // ★ FIXED v1.9.1: Accept BOTH camelCase and snake_case (Inventory.jsx v1.5.0 sends snake_case).
+        const itemName = req.body.itemName ?? req.body.item_name;
+        const quantity = Number(req.body.quantity);
+        const costPrice = Number(req.body.costPrice ?? req.body.cost_price);
+        const sellingPrice = Number(req.body.sellingPrice ?? req.body.selling_price);
+        const reorderLevel = Number(req.body.reorderLevel ?? req.body.reorder_level ?? 5);
+        const baseUnit = req.body.baseUnit ?? req.body.base_unit ?? 'Piece';
+        const packs = req.body.packs || [];
 
         if (!businessId) {
             return res.status(400).json({ success: false, message: 'Business context required' });
         }
-        if (!itemName || itemName.length < 2) {
+        if (!itemName || String(itemName).trim().length < 2) {
             return res.status(400).json({ success: false, message: 'Item name must be at least 2 characters' });
         }
-        if (!quantity || quantity <= 0) {
+        if (!Number.isFinite(quantity) || quantity <= 0) {
             return res.status(400).json({ success: false, message: 'Quantity must be greater than 0' });
         }
-        if (costPrice === undefined || costPrice < 0) {
+        if (!Number.isFinite(costPrice) || costPrice < 0) {
             return res.status(400).json({ success: false, message: 'Cost price must be a valid number' });
         }
-        if (sellingPrice === undefined || sellingPrice < 0) {
+        if (!Number.isFinite(sellingPrice) || sellingPrice < 0) {
             return res.status(400).json({ success: false, message: 'Selling price must be a valid number' });
+        }
+        if (!Number.isFinite(reorderLevel) || reorderLevel < 0) {
+            return res.status(400).json({ success: false, message: 'Reorder level cannot be negative' });
+        }
+
+        const packError = validatePacks(packs, baseUnit);
+        if (packError) {
+            return res.status(400).json({ success: false, message: packError });
         }
 
         const existing = await inventoryRepo.findByNameIgnoreCase(businessId, itemName);
@@ -227,7 +276,7 @@ router.post('/', requireRole(...WRITE_ROLES), invalidateAfterWrite, async (req, 
         const newItem = await inventoryRepo.create({
             userId,
             businessId,
-            item_name: itemName,
+            item_name: String(itemName).trim(),
             quantity: quantity,
             cost_price: costPrice,
             selling_price: sellingPrice,
@@ -241,7 +290,7 @@ router.post('/', requireRole(...WRITE_ROLES), invalidateAfterWrite, async (req, 
                 await query(
                     `INSERT INTO inventory_packs (inventory_id, pack_name, multiplier, selling_price) 
                      VALUES ($1, $2, $3, $4)`,
-                    [newItem.id, pack.packName, pack.multiplier, pack.sellingPrice || 0]
+                    [newItem.id, String(pack.packName ?? pack.pack_name).trim(), Number(pack.multiplier), Number(pack.sellingPrice ?? pack.selling_price) || 0]
                 );
             }
         }
@@ -285,7 +334,13 @@ router.put('/:id', requireRole(...WRITE_ROLES), invalidateAfterWrite, async (req
         const { id } = req.params;
         const userId = req.user.id;
         const businessId = req.user.businessId;
-        const { itemName, costPrice, sellingPrice, reorderLevel, baseUnit, packs } = req.body;
+        // ★ FIXED v1.9.1: Accept BOTH camelCase and snake_case.
+        const itemName = req.body.itemName ?? req.body.item_name;
+        const costPrice = req.body.costPrice ?? req.body.cost_price;
+        const sellingPrice = req.body.sellingPrice ?? req.body.selling_price;
+        const reorderLevel = req.body.reorderLevel ?? req.body.reorder_level;
+        const baseUnit = req.body.baseUnit ?? req.body.base_unit;
+        const packs = req.body.packs;
 
         const existing = await inventoryRepo.findById(id);
         if (!existing) {
@@ -295,11 +350,32 @@ router.put('/:id', requireRole(...WRITE_ROLES), invalidateAfterWrite, async (req
             return res.status(403).json({ success: false, message: 'Access denied' });
         }
 
+        const effectiveBase = baseUnit ?? existing.base_unit;
+        if (packs !== undefined) {
+          const packError = validatePacks(packs, effectiveBase);
+          if (packError) return res.status(400).json({ success: false, message: packError });
+        }
+
         const updateData = {};
-        if (itemName !== undefined) updateData.item_name = itemName;
-        if (costPrice !== undefined) updateData.cost_price = costPrice;
-        if (sellingPrice !== undefined) updateData.selling_price = sellingPrice;
-        if (reorderLevel !== undefined) updateData.reorder_level = reorderLevel;
+        if (itemName !== undefined) {
+          if (String(itemName).trim().length < 2) return res.status(400).json({ success: false, message: 'Item name must be at least 2 characters' });
+          updateData.item_name = String(itemName).trim();
+        }
+        if (costPrice !== undefined) {
+          const v = Number(costPrice);
+          if (!Number.isFinite(v) || v < 0) return res.status(400).json({ success: false, message: 'Cost price cannot be negative' });
+          updateData.cost_price = v;
+        }
+        if (sellingPrice !== undefined) {
+          const v = Number(sellingPrice);
+          if (!Number.isFinite(v) || v < 0) return res.status(400).json({ success: false, message: 'Selling price cannot be negative' });
+          updateData.selling_price = v;
+        }
+        if (reorderLevel !== undefined) {
+          const v = Number(reorderLevel);
+          if (!Number.isFinite(v) || v < 0) return res.status(400).json({ success: false, message: 'Reorder level cannot be negative' });
+          updateData.reorder_level = v;
+        }
         if (baseUnit !== undefined) updateData.base_unit = baseUnit;
 
         const updated = await inventoryRepo.update(id, updateData);
@@ -311,7 +387,7 @@ router.put('/:id', requireRole(...WRITE_ROLES), invalidateAfterWrite, async (req
                     await query(
                         `INSERT INTO inventory_packs (inventory_id, pack_name, multiplier, selling_price) 
                          VALUES ($1, $2, $3, $4)`,
-                        [id, pack.packName, pack.multiplier, pack.sellingPrice || 0]
+                        [id, String(pack.packName ?? pack.pack_name).trim(), Number(pack.multiplier), Number(pack.sellingPrice ?? pack.selling_price) || 0]
                     );
                 }
             }
@@ -329,17 +405,14 @@ router.put('/:id', requireRole(...WRITE_ROLES), invalidateAfterWrite, async (req
     }
 });
 
-// =============================================
-// PATCH /api/inventory/:id/stock — FIXED
-// =============================================
 router.patch('/:id/stock', requireRole(...WRITE_ROLES), invalidateAfterWrite, async (req, res) => {
     try {
         const { id } = req.params;
         const userId = req.user.id;
         const businessId = req.user.businessId;
-        
-        // ★ THE FIX: Force numbers and reject strings
+
         const adjustment = Number(req.body?.adjustment);
+        const soldUnit = req.body?.soldUnit || null;
         const reason = req.body?.reason;
 
         if (!Number.isFinite(adjustment)) {
@@ -357,54 +430,20 @@ router.patch('/:id/stock', requireRole(...WRITE_ROLES), invalidateAfterWrite, as
             return res.status(403).json({ success: false, message: 'Access denied' });
         }
 
-        // ★ THE FIX: Force numbers on both sides so "40.5" + "-3" doesn't become "40.5-3"
-        const currentQuantity = Number(existing.quantity) || 0;
-        const newQuantity = currentQuantity + adjustment;
-
-        if (newQuantity < 0) {
-            return res.status(400).json({
-                success: false,
-                message: `Cannot adjust stock. Current quantity: ${currentQuantity}, Adjustment: ${adjustment} would result in negative stock.`
-            });
-        }
-
-        // Round to 3 decimals to match DB precision
-        const roundedQuantity = Math.round(newQuantity * 1000) / 1000;
-        const updated = await inventoryRepo.update(id, { quantity: roundedQuantity });
-
-        const adj = adjustment;
-        const absQty = Math.abs(adj);
-        const cost = Number(existing.cost_price) || 0;
-
-        await writeMovementSafe({
-            inventoryItemId: existing.id,
-            businessId,
+        const result = await adjustStockUseCase.execute({
             userId,
-            movementType: adj > 0 ? 'ADJUSTMENT_IN' : 'ADJUSTMENT_OUT',
-            quantity: absQty,
-            unitCost: cost,
-            totalCost: absQty * cost,
-            quantityBefore: currentQuantity,
-            quantityAfter: roundedQuantity,
-            costPriceBefore: cost,
-            costPriceAfter: cost,
-            referenceType: 'ADJUSTMENT',
-            referenceId: null,
-            reason: reason || (adj > 0 ? 'Manual stock increase' : 'Manual stock decrease'),
+            businessId,
+            inventoryItemId: id,
+            adjustment: adjustment,
+            soldUnit: soldUnit,
+            reason: reason,
             notes: '',
-            metadata: {},
-            createdAt: new Date(),
         });
 
         res.json({
             success: true,
-            message: `Stock adjusted by ${adj} (${adj > 0 ? 'added' : 'removed'})`,
-            data: {
-                previousQuantity: currentQuantity,
-                newQuantity: roundedQuantity,
-                adjustment: adj,
-                item: updated
-            }
+            message: result.message,
+            data: result
         });
 
     } catch (error) {

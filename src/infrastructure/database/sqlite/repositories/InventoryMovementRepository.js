@@ -1,4 +1,5 @@
 // src/infrastructure/database/sqlite/repositories/InventoryMovementRepository.js
+// v1.1.0 — Forces Number() casting on hydrated decimal fields to prevent string leaks from Postgres NUMERIC types.
 // Postgres async. Same logic as SQLite.
 
 const BaseRepository = require('./BaseRepository');
@@ -239,13 +240,14 @@ class InventoryMovementRepository extends BaseRepository {
             businessId: row.business_id,
             userId: row.user_id,
             movementType: row.movement_type,
-            quantity: row.quantity,
-            unitCost: Number(row.unit_cost),
-            totalCost: Number(row.total_cost),
-            quantityBefore: row.quantity_before,
-            quantityAfter: row.quantity_after,
-            costPriceBefore: Number(row.cost_price_before),
-            costPriceAfter: Number(row.cost_price_after),
+            // ★ FIXED: Force Number() to prevent string leaks from Postgres NUMERIC
+            quantity: Number(row.quantity) || 0,
+            unitCost: Number(row.unit_cost) || 0,
+            totalCost: Number(row.total_cost) || 0,
+            quantityBefore: Number(row.quantity_before) || 0,
+            quantityAfter: Number(row.quantity_after) || 0,
+            costPriceBefore: Number(row.cost_price_before) || 0,
+            costPriceAfter: Number(row.cost_price_after) || 0,
             referenceType: row.reference_type,
             referenceId: row.reference_id,
             reason: row.reason,
