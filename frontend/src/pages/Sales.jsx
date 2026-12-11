@@ -1,6 +1,8 @@
 // frontend/src/pages/Sales.jsx
-// v1.4.0-prod — Passes unitMultiplier + soldUnit to backend so pack sales
-//               deduct correct base quantity (Carton = 20 pieces, etc.)
+// v1.5.2-prod — Strips all frontend math (totalCost, totalRevenue, totalProfit, costPrice, unitMultiplier) from payload.
+//               Backend owns 100% of calculations. Frontend sends only intent + editable sellingPrice override.
+//               FIX v1.5.1: sellingPrice empty → null (use DB list price), NOT 0 (free sale).
+//               FIX v1.5.2: PARTIAL amount must be < total. PARTIAL + full amount blocked (was allowing PARTIAL with 0 balance).
 
 import { useState, useMemo } from 'react';
 import { useAuth } from '../context/AuthContext';
@@ -43,7 +45,6 @@ const Sales = () => {
   const [error, setError] = useState('');
   const [success, setSuccess] = useState('');
 
-  // Local search filter (only filters the current page of results)
   const filteredSales = useMemo(() => {
     if (!searchQuery.trim()) return sales;
     const q = searchQuery.toLowerCase();
@@ -86,24 +87,23 @@ const Sales = () => {
     setIsSubmitting(true);
 
     try {
+      // ★ FIXED: Only send raw intent. Backend calculates all totals.
+      // sellingPrice: null = use DB list price. Number = discount override (0 only if user typed 0 for free promo).
+      // NO costPrice, NO unitMultiplier, NO totalCost / totalRevenue / totalProfit.
       const saleData = {
         customerName: data.customerName.trim(),
         customerPhone: data.customerPhone.trim(),
         items: data.items.map(item => ({
           name: item.name.trim(),
-          quantity: parseInt(item.quantity) || 1,
-          costPrice: parseFloat(item.costPrice) || 0,
-          sellingPrice: parseFloat(item.sellingPrice) || 0,
+          quantity: parseFloat(item.quantity) || 1,
+          sellingPrice: (item.sellingPrice === '' || item.sellingPrice === null || item.sellingPrice === undefined)
+            ? null
+            : parseFloat(item.sellingPrice),
           inventoryId: item.inventoryId || null,
-          // ★ CRITICAL FIX: Forward pack metadata so backend deducts base quantity
-          unitMultiplier: item.unitMultiplier || 1,
           soldUnit: item.soldUnit || 'Piece',
         })),
-        totalCost: data.totalCost,
-        totalRevenue: data.totalRevenue,
-        totalProfit: data.totalProfit,
         paymentStatus: data.paymentStatus,
-        date: data.date,
+        saleDate: data.date,
         notes: data.notes.trim(),
         businessId: user?.businessId || user?.id,
         skipInventory: data.skipInventory || false,
@@ -158,7 +158,6 @@ const Sales = () => {
       {displayError && <div className="bg-red-50 dark:bg-red-900/20 border border-red-200 dark:border-red-800 text-red-700 dark:text-red-400 px-4 py-3 rounded-lg">{displayError}</div>}
       {success && <div className="bg-green-50 dark:bg-green-900/20 border border-green-200 dark:border-green-800 text-green-700 dark:text-green-400 px-4 py-3 rounded-lg">{success}</div>}
 
-      {/* Search Bar */}
       <div className="relative">
         <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-5 h-5 text-gray-400" />
         <input
@@ -238,9 +237,9 @@ const Sales = () => {
             </tbody>
           </table>
         </div>
-        <Pagination 
-          pagination={pagination} 
-          onPageChange={goToPage} 
+        <Pagination
+          pagination={pagination}
+          onPageChange={goToPage}
           onLimitChange={setLimit}
           currentLimit={currentLimit}
         />
@@ -296,8 +295,10 @@ const Sales = () => {
             setError('Please enter a valid payment amount');
             return;
           }
-          if (amount > totalRevenue) {
-            setError(`Payment amount exceeds total of ₦${totalRevenue.toLocaleString()}`);
+          // ★ FIXED v1.5.2: PARTIAL must be STRICTLY less than total.
+          // PARTIAL + full amount = PAID, not PARTIAL with 0 balance. Block it here, backend also guards.
+          if (amount >= totalRevenue) {
+            setError(`For partial payment, amount must be less than total of ₦${totalRevenue.toLocaleString()}. Choose PAID for full payment.`);
             return;
           }
           setError('');

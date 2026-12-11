@@ -1,7 +1,11 @@
 // frontend/src/components/Inventory/AdjustStockModal.jsx
-// v1.3.0-prod — Fixes negative math bug and allows decimals.
+// v1.4.1-prod — Adds soldUnit selector (Base + Packs) to prevent manual conversion math.
+//               FIX v1.4.1: soldUnit syncs when item changes (useEffect).
+//               FIX v1.4.1: Restores New Quantity preview in confirm step (with pack conversion).
+//               FIX v1.4.1: Restores Remove validation in frontend (using pack multiplier for UX, backend is truth).
+//               FIX v1.4.1: Error shown in confirm step too.
 
-import { useState } from 'react';
+import { useState, useEffect } from 'react';
 import { X } from 'lucide-react';
 import { useWriteGuard } from '../../hooks/useWriteGuard';
 import ReadOnlyBanner from '../common/ReadOnlyBanner';
@@ -10,12 +14,53 @@ const AdjustStockModal = ({ isOpen, item, onClose, onSubmit }) => {
   const { canWrite, guardMessage } = useWriteGuard();
 
   const [adjustType, setAdjustType] = useState('add');
-  const [quantity, setQuantity] = useState(''); 
+  const [quantity, setQuantity] = useState('');
+  const [soldUnit, setSoldUnit] = useState(item?.base_unit || 'Piece');
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
   const [step, setStep] = useState(1);
 
+  // ★ FIXED v1.4.1: Sync soldUnit when item changes (e.g. Biscuits -> Rice).
+  // useState initial value only runs once, so without this it stays stale.
+  useEffect(() => {
+    if (item) {
+      setSoldUnit(item.base_unit || 'Piece');
+      setQuantity('');
+      setAdjustType('add');
+      setStep(1);
+      setError('');
+    }
+  }, [item?.id]);
+
   if (!isOpen || !item) return null;
+
+  const unitOptions = [
+    { name: item.base_unit || 'Piece', label: `1 ${item.base_unit || 'Piece'} (Base)`, multiplier: 1 },
+    ...(item.packs || []).map(p => ({
+      name: p.pack_name,
+      label: `${p.pack_name} (${p.multiplier} ${item.base_unit || 'Piece'})`,
+      multiplier: Number(p.multiplier) || 1,
+    }))
+  ];
+
+  const selectedMultiplier = unitOptions.find(o => o.name === soldUnit)?.multiplier || 1;
+  const currentQty = Number(item.quantity) || 0;
+
+  // ★ FIXED v1.4.1: Frontend preview of base-unit impact. Backend re-calculates truth.
+  const getBaseQty = () => {
+    const qty = Math.abs(parseFloat(quantity)) || 0;
+    if (adjustType === 'set') return qty; // Set only allowed on base unit
+    return qty * selectedMultiplier;
+  };
+
+  const getNewQuantity = () => {
+    const qty = Math.abs(parseFloat(quantity)) || 0;
+    if (adjustType === 'add') return currentQty + qty * selectedMultiplier;
+    if (adjustType === 'remove') return currentQty - qty * selectedMultiplier;
+    return qty; // set
+  };
+
+  const newQuantity = getNewQuantity();
 
   const handleNext = () => {
     const qty = parseFloat(quantity);
@@ -23,9 +68,18 @@ const AdjustStockModal = ({ isOpen, item, onClose, onSubmit }) => {
       setError('Quantity must be greater than 0');
       return;
     }
-    if (adjustType === 'remove' && qty > item.quantity) {
-      setError(`Cannot remove ${qty} units. Only ${item.quantity} units available.`);
+    if (adjustType === 'set' && soldUnit !== item.base_unit) {
+      setError('"Set Exact" only works with the Base Unit. Use Add/Remove for packs.');
       return;
+    }
+    // ★ FIXED v1.4.1: Restore frontend Remove validation using multiplier for UX.
+    // Backend still validates truth (if packs changed, backend wins).
+    if (adjustType === 'remove') {
+      const baseToRemove = qty * selectedMultiplier;
+      if (baseToRemove > currentQty) {
+        setError(`Cannot remove ${qty} ${soldUnit} (= ${baseToRemove} ${item.base_unit}). Only ${currentQty} ${item.base_unit} available.`);
+        return;
+      }
     }
     setError('');
     setStep(2);
@@ -42,7 +96,7 @@ const AdjustStockModal = ({ isOpen, item, onClose, onSubmit }) => {
     setLoading(true);
     setError('');
     try {
-      const qty = Math.abs(parseFloat(quantity)); // Force positive input
+      const qty = Math.abs(parseFloat(quantity));
       let adjustment = 0;
 
       if (adjustType === 'add') {
@@ -50,12 +104,19 @@ const AdjustStockModal = ({ isOpen, item, onClose, onSubmit }) => {
       } else if (adjustType === 'remove') {
         adjustment = -qty;
       } else if (adjustType === 'set') {
-        adjustment = qty - Number(item.quantity || 0);
+        if (soldUnit !== item.base_unit) {
+          throw new Error('"Set Exact" only works with the Base Unit. Use Add/Remove for packs.');
+        }
+        adjustment = qty - currentQty;
       }
 
-      await onSubmit(item.id, { adjustment, reason: `Manual adjustment: ${adjustType} ${qty} units` });
+      await onSubmit(item.id, {
+        adjustment,
+        soldUnit,
+        reason: `Manual adjustment: ${adjustType} ${qty} ${soldUnit}`
+      });
     } catch (err) {
-      // Error handled in parent
+      setError(err.message || 'Failed to adjust');
     } finally {
       setLoading(false);
     }
@@ -64,20 +125,11 @@ const AdjustStockModal = ({ isOpen, item, onClose, onSubmit }) => {
   const handleClose = () => {
     setAdjustType('add');
     setQuantity('');
+    setSoldUnit(item?.base_unit || 'Piece');
     setStep(1);
     setError('');
     onClose();
   };
-
-  const getNewQuantity = () => {
-    const qty = Math.abs(parseFloat(quantity)) || 0;
-    const current = Number(item.quantity) || 0;
-    if (adjustType === 'add') return current + qty;
-    if (adjustType === 'remove') return current - qty;
-    return qty;
-  };
-
-  const newQuantity = getNewQuantity();
 
   if (step === 1) {
     return (
@@ -93,7 +145,7 @@ const AdjustStockModal = ({ isOpen, item, onClose, onSubmit }) => {
           <div className="p-6 space-y-4">
             <ReadOnlyBanner />
 
-            <p className="text-sm text-gray-600 dark:text-gray-400">Current Quantity: <span className="font-bold">{item.quantity || 0} units</span></p>
+            <p className="text-sm text-gray-600 dark:text-gray-400">Current Quantity: <span className="font-bold">{item.quantity || 0} {item.base_unit || 'units'}</span></p>
 
             {error && (
               <div className="p-3 bg-red-50 dark:bg-red-900/20 border border-red-200 dark:border-red-800 rounded-lg text-red-700 dark:text-red-400 text-sm">
@@ -122,7 +174,9 @@ const AdjustStockModal = ({ isOpen, item, onClose, onSubmit }) => {
             </div>
 
             <div>
-              <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">Quantity</label>
+              <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">
+                {adjustType === 'set' ? 'Set quantity to' : 'Quantity'}
+              </label>
               <input
                 type="number"
                 value={quantity}
@@ -132,6 +186,20 @@ const AdjustStockModal = ({ isOpen, item, onClose, onSubmit }) => {
                 step="any"
                 placeholder="0"
               />
+            </div>
+
+            <div>
+              <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">Unit</label>
+              <select
+                value={soldUnit}
+                onChange={(e) => { setSoldUnit(e.target.value); setError(''); }}
+                className="w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 text-gray-900 dark:text-white focus:ring-2 focus:ring-primary-500 focus:border-transparent"
+              >
+                {unitOptions.map((opt) => (
+                  <option key={opt.name} value={opt.name}>{opt.label}</option>
+                ))}
+              </select>
+              <p className="text-xs text-gray-500 mt-1">Backend converts packs to base units. You don’t need to do math.</p>
             </div>
 
             <div className="flex space-x-3 pt-4 border-t border-gray-200 dark:border-gray-700">
@@ -169,13 +237,22 @@ const AdjustStockModal = ({ isOpen, item, onClose, onSubmit }) => {
         <div className="p-6 space-y-4">
           <ReadOnlyBanner />
 
+          {error && (
+            <div className="p-3 bg-red-50 dark:bg-red-900/20 border border-red-200 dark:border-red-800 rounded-lg text-red-700 dark:text-red-400 text-sm">
+              {error}
+            </div>
+          )}
+
           <div className="bg-gray-50 dark:bg-gray-700/50 rounded-lg p-4 space-y-2">
             <p className="text-sm text-gray-600 dark:text-gray-400">Confirm stock adjustment:</p>
             <div className="space-y-1 text-sm">
               <p><span className="font-medium text-gray-700 dark:text-gray-300">Item:</span> {item.item_name}</p>
-              <p><span className="font-medium text-gray-700 dark:text-gray-300">Current Quantity:</span> {item.quantity || 0} units</p>
-              <p><span className="font-medium text-gray-700 dark:text-gray-300">Action:</span> {adjustType === 'add' ? 'Add' : adjustType === 'remove' ? 'Remove' : 'Set to'} {Math.abs(parseFloat(quantity))} units</p>
-              <p><span className="font-medium text-gray-700 dark:text-gray-300">New Quantity:</span> <span className="font-bold text-blue-600 dark:text-blue-400">{newQuantity} units</span></p>
+              <p><span className="font-medium text-gray-700 dark:text-gray-300">Current Quantity:</span> {item.quantity || 0} {item.base_unit || 'units'}</p>
+              <p><span className="font-medium text-gray-700 dark:text-gray-300">Action:</span> {adjustType === 'add' ? 'Add' : adjustType === 'remove' ? 'Remove' : 'Set to'} {Math.abs(parseFloat(quantity))} {soldUnit}</p>
+              {soldUnit !== item.base_unit && (
+                <p><span className="font-medium text-gray-700 dark:text-gray-300">In base units:</span> {getBaseQty()} {item.base_unit}</p>
+              )}
+              <p><span className="font-medium text-gray-700 dark:text-gray-300">New Quantity:</span> <span className="font-bold text-blue-600 dark:text-blue-400">{newQuantity} {item.base_unit}</span></p>
             </div>
           </div>
 

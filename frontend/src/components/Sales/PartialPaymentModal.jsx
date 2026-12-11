@@ -1,4 +1,6 @@
 // frontend/src/components/Sales/PartialPaymentModal.jsx
+// v1.1.0-prod — Adds (estimate) label to clarify that frontend totals are previews.
+
 import { X } from 'lucide-react';
 
 const PartialPaymentModal = ({ isOpen, data, totalRevenue, amount, setAmount, onContinue, onCancel }) => {
@@ -18,7 +20,7 @@ const PartialPaymentModal = ({ isOpen, data, totalRevenue, amount, setAmount, on
 
         <div className="p-4 space-y-4">
           <p className="text-sm text-gray-600 dark:text-gray-400">
-            Total amount due: <span className="font-bold text-gray-900 dark:text-white">₦{totalRevenue.toLocaleString()}</span>
+            Total amount due <span className="text-xs">(estimate)</span>: <span className="font-bold text-gray-900 dark:text-white">₦{totalRevenue.toLocaleString()}</span>
           </p>
 
           <div>

@@ -23,6 +23,10 @@ class Sale {
         cogs = 0,
         grossProfit = 0,
         marginPercentage = 0,
+        // ★ NEW: Universal Base Unit fields (Backend Resolved)
+        baseQty = null,
+        soldUnit = 'Piece',
+        unitMultiplier = 1,
     }) {
         this.id = id || null;
         this.userId = userId;
@@ -43,7 +47,14 @@ class Sale {
         
         // 🆕 Cost tracking
         this.unitCost = unitCost || 0;
-        this.cogs = cogs || (quantity * unitCost);
+        
+        // ★ NEW: BaseQty defaults to quantity if not provided
+        this.baseQty = baseQty !== null ? Number(baseQty) : Number(quantity);
+        this.soldUnit = soldUnit;
+        this.unitMultiplier = Number(unitMultiplier) || 1;
+        
+        // ★ FIXED MATH: COGS is calculated using baseQty, not pack quantity
+        this.cogs = cogs || (this.baseQty * this.unitCost);
         this.grossProfit = grossProfit || (this.totalPrice - this.cogs);
         this.marginPercentage = marginPercentage || 
             (this.totalPrice > 0 ? (this.grossProfit / this.totalPrice) * 100 : 0);
@@ -117,7 +128,12 @@ class Sale {
         const quantity = saleData.quantity;
         const unitPrice = saleData.unitPrice || inventoryItem?.selling_price || 0;
         const totalPrice = quantity * unitPrice;
-        const cogs = quantity * unitCost;
+        
+        // ★ FIXED: ONLY trust the multiplier passed from the backend resolver
+        const multiplier = saleData.resolvedMultiplier || 1;
+        const baseQty = quantity * multiplier;
+        
+        const cogs = baseQty * unitCost;
         const grossProfit = totalPrice - cogs;
         const marginPercentage = totalPrice > 0 ? (grossProfit / totalPrice) * 100 : 0;
 
@@ -139,6 +155,10 @@ class Sale {
             cogs,
             grossProfit,
             marginPercentage,
+            // ★ NEW
+            baseQty,
+            soldUnit: saleData.soldUnit || 'Piece',
+            unitMultiplier: multiplier,
         });
     }
 
@@ -165,6 +185,10 @@ class Sale {
             cogs: this.cogs,
             grossProfit: this.grossProfit,
             marginPercentage: this.marginPercentage,
+            // ★ NEW
+            baseQty: this.baseQty,
+            soldUnit: this.soldUnit,
+            unitMultiplier: this.unitMultiplier,
         };
     }
 }
