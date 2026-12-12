@@ -1,8 +1,7 @@
 // frontend/src/components/Sales/RecordSaleModal.jsx
+// v3.3.4-prod — Adds costPrice and unitMultiplier back to setConfirmData for ConfirmModal preview.
+//               These are display-only; Sales.jsx strips them before the API call.
 // v3.3.3-prod — Moves "+ Add Item" to bottom full-width button. Adds auto-scroll + focus.
-//               FIX v3.3.3: Auto-focus only on ADD, not on mount or on remove.
-//               FIX v3.3.3: Ref callback uses braces (React 19 cleanup fix) + scrollIntoView.
-//               Preserves all v3.3.1 logic (no frontend math, soldUnit defaults, negative price check).
 
 import { useState, useEffect, useRef } from 'react';
 import { X, Trash2, AlertTriangle, Plus } from 'lucide-react';
@@ -27,9 +26,7 @@ const RecordSaleModal = ({ isOpen, onClose, user, setConfirmData, setError }) =>
   const [isLoadingInventory, setIsLoadingInventory] = useState(false);
   const [showInventoryWarning, setShowInventoryWarning] = useState(false);
 
-  // ★ v3.3.2: Refs for auto-scroll to the latest item row
   const itemRefs = useRef([]);
-  // ★ FIXED v3.3.3: Track previous length so we only focus on ADD
   const prevItemsLength = useRef(formData.items.length);
 
   useEffect(() => {
@@ -38,7 +35,6 @@ const RecordSaleModal = ({ isOpen, onClose, user, setConfirmData, setError }) =>
     }
   }, [isOpen]);
 
-  // ★ FIXED v3.3.3: Only focus + scroll when an item was ADDED, not on mount or on remove
   useEffect(() => {
     if (formData.items.length > prevItemsLength.current) {
       const lastIndex = formData.items.length - 1;
@@ -211,6 +207,10 @@ const RecordSaleModal = ({ isOpen, onClose, user, setConfirmData, setError }) =>
             : parseFloat(item.sellingPrice),
         inventoryId: item.inventoryId || null,
         soldUnit: item.soldUnit || 'Piece',
+        // ★ FIXED v3.3.4: Include costPrice and unitMultiplier for ConfirmModal preview ONLY.
+        // Sales.jsx strips these before the API call, so backend math is safe.
+        costPrice: parseFloat(item.costPrice) || 0,
+        unitMultiplier: item.unitMultiplier || 1,
       })),
       totalCost,
       totalRevenue,
@@ -338,7 +338,6 @@ const RecordSaleModal = ({ isOpen, onClose, user, setConfirmData, setError }) =>
           <div>
             <div className="flex items-center justify-between mb-2">
               <label className="block text-sm font-medium text-gray-700 dark:text-gray-300">Items *</label>
-              {/* ★ REMOVED top Add Item — moved to bottom */}
             </div>
 
             <div className="grid grid-cols-12 gap-2 mb-1 text-xs text-gray-500 dark:text-gray-400">

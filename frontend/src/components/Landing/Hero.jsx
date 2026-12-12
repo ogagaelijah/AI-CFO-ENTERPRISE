@@ -1,4 +1,8 @@
 // frontend/src/components/Landing/Hero.jsx
+// v1.6.1 — FIX: Tagline now Title Case (not ALL CAPS) + same colour as headline.
+//               text-gray-900 dark:text-white — white in dark mode, dark in light mode.
+// v1.6.0 — Adds enterprise tagline above industry switcher.
+//           FIX: Forces perfect mobile centering with flex flex-col items-center.
 // v1.5.2 — Restores premium gradient on the CFO keyword in the dynamic headline.
 
 import { Link } from 'react-router-dom';
@@ -14,10 +18,8 @@ const ICON_MAP = {
 };
 
 export default function Hero({ activeIndustry, setActiveIndustry }) {
-  // Safety net: if activeIndustry is missing or invalid, fallback to retail
   const currentContent = INDUSTRIES[activeIndustry] || INDUSTRIES.retail;
 
-  // Split the headline to apply the gradient to "CFO" if it exists at the end
   const renderHeadline = (text) => {
     const parts = text.split(' CFO');
     if (parts.length > 1) {
@@ -45,7 +47,13 @@ export default function Hero({ activeIndustry, setActiveIndustry }) {
         <div className="grid lg:grid-cols-2 gap-12 lg:gap-16 items-center">
           
           {/* Left Column: Copy & CTAs */}
-          <div className="max-w-2xl mx-auto lg:mx-0 text-center lg:text-left fade-in visible">
+          <div className="max-w-2xl mx-auto lg:mx-0 flex flex-col items-center lg:items-start text-center lg:text-left fade-in visible w-full">
+            
+            {/* ★ FIXED v1.6.1: Title Case, same colour as headline — NOT all caps, NOT grey */}
+            <p className="text-base md:text-lg font-medium text-gray-900 dark:text-white leading-relaxed mb-4 text-center lg:text-left w-full">
+              A Financial Analytics and Business Management Platform for African Organizations
+            </p>
+
             <div className="inline-flex items-center px-3 py-1.5 rounded-full bg-primary-50 dark:bg-primary-900/30 text-primary-700 dark:text-gold-400 text-xs font-semibold mb-6 border border-primary-200 dark:border-primary-700 shadow-sm">
               <Zap className="w-3.5 h-3.5 mr-2" />
               Built for the way you work
@@ -81,10 +89,10 @@ export default function Hero({ activeIndustry, setActiveIndustry }) {
               {currentContent.heroSubheadline}
             </p>
 
-            <div className="flex flex-col sm:flex-row items-center justify-center lg:justify-start gap-4 mb-8">
+            <div className="flex flex-col sm:flex-row items-center justify-center lg:justify-start gap-4 mb-8 w-full sm:w-auto">
               <Link
                 to="/register"
-                className="btn-primary w-full sm:w-auto text-base md:text-lg px-8 py-4 shadow-glow group"
+                className="btn-primary w-full sm:w-auto text-base md:text-lg px-8 py-4 shadow-glow group justify-center"
               >
                 Start 14-day free trial
                 <ChevronRight className="w-5 h-5 ml-2 group-hover:translate-x-1 transition-transform" />
@@ -92,14 +100,14 @@ export default function Hero({ activeIndustry, setActiveIndustry }) {
 
               <a
                 href="#features"
-                className="btn-secondary w-full sm:w-auto text-base md:text-lg px-8 py-4 group"
+                className="btn-secondary w-full sm:w-auto text-base md:text-lg px-8 py-4 group justify-center"
               >
                 See how it works
                 <ArrowRight className="w-4 h-4 ml-2 text-gray-400 group-hover:text-gray-600 dark:group-hover:text-gray-200 transition-colors" />
               </a>
             </div>
 
-            <div className="flex flex-col sm:flex-row items-center justify-center lg:justify-start gap-4 mt-6 pt-6 border-t border-gray-200 dark:border-slate-800">
+            <div className="flex flex-col sm:flex-row items-center justify-center lg:justify-start gap-4 mt-6 pt-6 border-t border-gray-200 dark:border-slate-800 w-full">
               <a
                 href="/ai-cfo-app.apk"
                 download
