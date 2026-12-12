@@ -1,7 +1,10 @@
-
 // frontend/src/components/Sales/SaleDetailModal.jsx
-// v1.5.0-prod — Awaits lazy-loaded sale receipt PDF generation
-//               and handles download failures safely.
+// v1.6.1-prod — FIX: Cost column now shows EFFECTIVE cost per sold unit first.
+//               e.g. Coke: ₦2,250 (0.5x ₦4,500 base) | Blue Band: ₦12,000 (6x ₦2,000 base)
+//               FIX: Totals now summed from displayed rows (single source of truth), not sale.*
+// v1.6.0-prod — FIX: Shows soldUnit label for all non-base units (including 0.5, 0.25).
+//               Clarifies "Unit Cost" header as "Cost (Base)" when multipliers are used.
+// v1.5.0-prod — Awaits lazy-loaded sale receipt PDF generation.
 
 import { X, Printer, Download } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext';
@@ -53,9 +56,39 @@ const SaleDetailModal = ({ isOpen, sale, isLoading, onClose, businessInfo = null
     }
   };
 
+  // ★ FIXED v1.6.1: Single source of truth — build rows once, Totals = sum(rows).
+  // Effective Cost = COGS / Qty (per SOLD unit), so it matches Sell Price base.
+  // Base Cost = item.costPrice / unitCost (per BASE unit, from backend).
+  let calcTotalRevenue = 0;
+  let calcTotalCogs = 0;
+  let calcTotalProfit = 0;
+
+  const rows = items.map((item) => {
+    const qty = Number(item.quantity) || 0;
+    const baseCost = Number(item.costPrice || item.unitCost) || 0;
+    const sell = Number(item.sellingPrice || item.unitPrice) || 0;
+    const total = qty * sell;
+
+    const multiplier = Number(item.unitMultiplier) || 1;
+    // Use backend COGS if available, else qty * baseCost * multiplier
+    const cogs = item.cogs !== undefined && item.cogs !== null
+      ? Number(item.cogs)
+      : qty * baseCost * multiplier;
+    const profit = total - cogs;
+
+    // ★ Effective cost per SOLD unit — this is what the cashier should compare to Sell.
+    const effectiveCost = qty > 0 ? cogs / qty : 0;
+
+    calcTotalRevenue += total;
+    calcTotalCogs += cogs;
+    calcTotalProfit += profit;
+
+    return { item, qty, baseCost, sell, total, cogs, profit, multiplier, effectiveCost };
+  });
+
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50 backdrop-blur-sm">
-      <div className="bg-white dark:bg-slate-800 rounded-xl shadow-xl w-full max-w-2xl max-h-[90vh] overflow-y-auto">
+      <div className="bg-white dark:bg-slate-800 rounded-xl shadow-xl w-full max-w-3xl max-h-[90vh] overflow-y-auto">
         <div className="flex items-center justify-between p-4 border-b border-gray-200 dark:border-slate-700 sticky top-0 bg-white dark:bg-slate-800 z-10">
           <h2 className="text-xl font-bold text-gray-900 dark:text-white">Sale Details</h2>
           <button
@@ -110,35 +143,32 @@ const SaleDetailModal = ({ isOpen, sale, isLoading, onClose, businessInfo = null
                 </tr>
               </thead>
               <tbody className="divide-y divide-gray-200 dark:divide-slate-700">
-                {items.length === 0 ? (
+                {rows.length === 0 ? (
                   <tr>
                     <td colSpan="7" className="px-3 py-4 text-center text-gray-500 dark:text-gray-400">
                       No items
                     </td>
                   </tr>
                 ) : (
-                  items.map((item, idx) => {
-                    const qty = item.quantity || 0;
-                    const cost = item.costPrice || item.unitCost || 0;
-                    const sell = item.sellingPrice || item.unitPrice || 0;
-                    const total = qty * sell;
-
-                    // Use backend's calculated item.cogs if available.
-                    // Falls back to qty * cost for backward compatibility with old sales.
-                    const cogs = item.cogs !== undefined ? item.cogs : (qty * cost);
-                    const profit = total - cogs;
-
+                  rows.map(({ item, qty, baseCost, sell, total, cogs, profit, multiplier, effectiveCost }, idx) => {
                     return (
                       <tr key={idx} className="hover:bg-gray-50 dark:hover:bg-slate-700/50">
                         <td className="px-3 py-2 text-gray-900 dark:text-white">
                           {item.name}
-                          {item.unitMultiplier > 1 && (
-                            <span className="block text-xs text-blue-500 mt-0.5">({item.unitMultiplier} units)</span>
+                          {/* ★ Show label for ALL non-base units (0.5, 0.25, 6, etc.) */}
+                          {multiplier !== 1 && (
+                            <span className="block text-xs text-blue-500 mt-0.5">({multiplier}x base)</span>
                           )}
                         </td>
                         <td className="px-3 py-2 text-center text-gray-600 dark:text-gray-400">{qty}</td>
                         <td className="px-3 py-2 text-right text-gray-600 dark:text-gray-400">
-                          ₦{cost.toLocaleString()}
+                          {/* ★ FIXED v1.6.1: Effective cost first, base breakdown in brackets for packs/halves */}
+                          <span className="font-medium text-gray-900 dark:text-white">₦{effectiveCost.toLocaleString()}</span>
+                          {multiplier !== 1 && (
+                            <span className="block text-xs text-gray-400">
+                              ({multiplier}x ₦{baseCost.toLocaleString()} base)
+                            </span>
+                          )}
                         </td>
                         <td className="px-3 py-2 text-right text-gray-600 dark:text-gray-400">
                           ₦{sell.toLocaleString()}
@@ -169,19 +199,19 @@ const SaleDetailModal = ({ isOpen, sale, isLoading, onClose, businessInfo = null
                     Totals:
                   </td>
                   <td className="px-3 py-2 text-right text-blue-600 dark:text-blue-400">
-                    ₦{(sale.total_price || 0).toLocaleString()}
+                    ₦{calcTotalRevenue.toLocaleString()}
                   </td>
                   <td className="px-3 py-2 text-right text-orange-600 dark:text-orange-400">
-                    ₦{(sale.cogs || 0).toLocaleString()}
+                    ₦{calcTotalCogs.toLocaleString()}
                   </td>
                   <td
                     className={`px-3 py-2 text-right ${
-                      (sale.gross_profit || 0) >= 0
+                      calcTotalProfit >= 0
                         ? 'text-green-600 dark:text-green-400'
                         : 'text-red-600 dark:text-red-400'
                     }`}
                   >
-                    ₦{(sale.gross_profit || 0).toLocaleString()}
+                    ₦{calcTotalProfit.toLocaleString()}
                   </td>
                 </tr>
               </tfoot>

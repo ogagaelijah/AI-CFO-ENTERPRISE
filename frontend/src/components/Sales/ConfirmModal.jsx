@@ -1,4 +1,7 @@
 // frontend/src/components/Sales/ConfirmModal.jsx
+// v2.1.2-prod — FIX: Totals now summed from displayed rows (single source of truth), not passed totals.
+//               FIX: tfoot columns aligned — Total Cost under Cost, Total Revenue under Total, Total Profit under Profit.
+// v2.1.1-prod — FIX: Shows multiplier label for all non-base units (was > 1, broke Half Cartons at 0.5).
 // v2.1.0-prod — Fixes pack COGS calculation and restores original table structure.
 
 import { X, Loader2 } from 'lucide-react';
@@ -6,7 +9,32 @@ import { X, Loader2 } from 'lucide-react';
 const ConfirmModal = ({ isOpen, data, totalRevenue, onConfirm, onCancel, submitting = false }) => {
   if (!isOpen || !data) return null;
 
-  const { items = [], totalCost = 0, totalRevenue: rev = 0, totalProfit = 0, customerName, paymentStatus, notes } = data;
+  const { items = [], customerName, paymentStatus, notes } = data;
+
+  // ★ FIXED v2.1.2: Single source of truth — Totals = sum(rows), never passed totals.
+  // Rows and Totals now use the EXACT same math, so they can never drift apart.
+  let calcTotalQty = 0;
+  let calcTotalCost = 0;
+  let calcTotalRevenue = 0;
+  let calcTotalProfit = 0;
+
+  const rows = items.map((item) => {
+    const qty = parseFloat(item.quantity) || 0;
+    // ★ costPrice already includes pack multiplier from RecordSaleModal — DO NOT multiply again
+    const cost = parseFloat(item.costPrice) || 0;
+    const sell = parseFloat(item.sellingPrice) || 0;
+
+    const total = qty * sell;
+    const rowCogs = qty * cost;
+    const profit = total - rowCogs;
+
+    calcTotalQty += qty;
+    calcTotalCost += rowCogs;
+    calcTotalRevenue += total;
+    calcTotalProfit += profit;
+
+    return { item, qty, cost, sell, total, rowCogs, profit };
+  });
 
   return (
     <div className="fixed inset-0 z-[60] flex items-center justify-center bg-black/50 p-4">
@@ -41,22 +69,14 @@ const ConfirmModal = ({ isOpen, data, totalRevenue, onConfirm, onCancel, submitt
                 </tr>
               </thead>
               <tbody className="divide-y divide-gray-200 dark:divide-slate-700">
-                {items.map((item, idx) => {
-                  const qty = parseFloat(item.quantity) || 0;
-                  const cost = parseFloat(item.costPrice) || 0;
-                  const sell = parseFloat(item.sellingPrice) || 0;
-                  
-                  const total = qty * sell;
-                  // ★ FIXED: item.costPrice already includes the pack multiplier from RecordSaleModal
-                  const rowCogs = qty * cost; 
-                  const profit = total - rowCogs;
-
+                {rows.map(({ item, qty, cost, sell, total, profit }, idx) => {
                   return (
                     <tr key={idx} className="hover:bg-gray-50 dark:hover:bg-slate-700/50">
                       <td className="px-3 py-2 text-gray-900 dark:text-white">
                         {item.name}
-                        {item.unitMultiplier > 1 && (
-                          <span className="block text-xs text-blue-500 mt-0.5">({item.unitMultiplier} units)</span>
+                        {/* ★ FIXED v2.1.1: Show label for ALL non-base units, including 0.5 (Half Carton) */}
+                        {item.unitMultiplier !== 1 && item.unitMultiplier !== undefined && (
+                          <span className="block text-xs text-blue-500 mt-0.5">({item.unitMultiplier}x base)</span>
                         )}
                       </td>
                       <td className="px-3 py-2 text-center text-gray-600 dark:text-gray-400">{qty}</td>
@@ -72,11 +92,15 @@ const ConfirmModal = ({ isOpen, data, totalRevenue, onConfirm, onCancel, submitt
               </tbody>
               <tfoot className="bg-gray-50 dark:bg-slate-700 font-bold">
                 <tr>
-                  <td colSpan="3" className="px-3 py-2 text-right text-gray-900 dark:text-white">Totals:</td>
-                  <td className="px-3 py-2 text-right text-gray-900 dark:text-white">₦{totalCost.toLocaleString()}</td>
-                  <td className="px-3 py-2 text-right text-blue-600 dark:text-blue-400">₦{rev.toLocaleString()}</td>
-                  <td className={`px-3 py-2 text-right ${totalProfit >= 0 ? 'text-green-600 dark:text-green-400' : 'text-red-600 dark:text-red-400'}`}>
-                    ₦{totalProfit.toLocaleString()}
+                  {/* ★ FIXED v2.1.2: 6 cells, 1 per header — no colSpan shift. */}
+                  {/* Item | Qty total | Total Cost | (blank Sell) | Total Revenue | Total Profit */}
+                  <td className="px-3 py-2 text-right text-gray-900 dark:text-white">Totals:</td>
+                  <td className="px-3 py-2 text-center text-gray-900 dark:text-white">{calcTotalQty}</td>
+                  <td className="px-3 py-2 text-right text-gray-900 dark:text-white">₦{calcTotalCost.toLocaleString()}</td>
+                  <td className="px-3 py-2 text-right text-gray-900 dark:text-white">—</td>
+                  <td className="px-3 py-2 text-right text-blue-600 dark:text-blue-400">₦{calcTotalRevenue.toLocaleString()}</td>
+                  <td className={`px-3 py-2 text-right ${calcTotalProfit >= 0 ? 'text-green-600 dark:text-green-400' : 'text-red-600 dark:text-red-400'}`}>
+                    ₦{calcTotalProfit.toLocaleString()}
                   </td>
                 </tr>
               </tfoot>

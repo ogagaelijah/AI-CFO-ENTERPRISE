@@ -1,4 +1,7 @@
 // frontend/src/components/Landing/Navbar.jsx
+// v1.3.1 — FIX: Use /favicon.svg (clean vector mark) instead of /pwa-192x192.png (padded raster PWA icon).
+//               Adds shrink-0 so logo never squishes on tiny phones.
+// v1.3.0 — Adds PWA logo, fixes mobile branding (AI CFO ENTERPRISE always visible).
 // v1.2.0 — Visual maturity pass. Preserves all existing logic and routing.
 
 import { useEffect, useRef, useState } from 'react';
@@ -53,11 +56,21 @@ export default function Navbar() {
     <header className="fixed top-0 left-0 right-0 bg-white/90 dark:bg-slate-900/90 backdrop-blur-md z-50 border-b border-gray-200 dark:border-slate-800 transition-colors duration-300">
       <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
         <div className="flex items-center justify-between h-16">
-          <Link to="/" className="flex items-center space-x-2">
-            <span className="text-2xl font-bold tracking-tight text-primary-600 dark:text-gold-400">AI CFO</span>
-            <span className="text-sm font-medium text-gray-500 dark:text-gray-400 hidden sm:inline tracking-wide">
-              ENTERPRISE
-            </span>
+          {/* ★ FIXED v1.3.1: Logo + Full Branding visible on all screens, vector mark */}
+          <Link to="/" className="flex items-center space-x-2.5 min-w-0">
+            <img 
+              src="/favicon.svg" 
+              alt="AI CFO Enterprise Logo" 
+              className="w-8 h-8 sm:w-9 sm:h-9 rounded-lg shadow-sm shrink-0"
+            />
+            <div className="flex flex-col sm:flex-row sm:items-baseline sm:space-x-1.5">
+              <span className="text-lg sm:text-xl font-bold tracking-tight text-primary-600 dark:text-gold-400 leading-none">
+                AI CFO
+              </span>
+              <span className="text-[10px] sm:text-sm font-bold text-gray-500 dark:text-gray-400 tracking-widest leading-none mt-0.5 sm:mt-0">
+                ENTERPRISE
+              </span>
+            </div>
           </Link>
 
           {/* Desktop nav */}
