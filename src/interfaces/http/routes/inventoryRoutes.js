@@ -1,4 +1,13 @@
 // src/interfaces/http/routes/inventoryRoutes.js
+// v1.10.1-prod — FIX: POST /:id/add-stock now forwards sellingPrice to AddStockUseCase v1.1.0.
+//               Without this, New Selling Price from RestockModal was dropped — Cost could
+//               exceed Selling with no Selling update. Backend guard in UseCase now reachable.
+//               FIX: PUT /:id now REJECTS base_unit change. Base Unit is locked after creation.
+//                    Restock / Adjust never change it either. Change base unit = create new item.
+//               Preserves v1.10.0: POST / (create) + PATCH /:id/stock (adjust) untouched.
+// v1.10.0-prod — Adds POST /:id/add-stock via AddStockUseCase v1.0.0 (dedicated restock for EXISTING item).
+//               ADDITIVE ONLY: POST / (create) + PATCH /:id/stock (adjust) untouched — purchase flow NOT broken.
+//               Purchase restock: old PATCH /stock still works. New POST /:id/add-stock logs IN / PURCHASE.
 // v1.9.1-prod — Routes PATCH /stock through AdjustStockUseCase to resolve soldUnit multipliers.
 //               FIX v1.9.1: POST/PUT accept BOTH camelCase (baseUnit/costPrice) AND snake_case (base_unit/cost_price) — Inventory.jsx v1.5.0 sends snake_case.
 //               FIX v1.9.1: POST/PUT coerce quantity/cost/selling to Number and validate finite + >= 0.
@@ -12,6 +21,7 @@ const router = express.Router();
 const InventoryRepository = require('../../../infrastructure/database/sqlite/repositories/InventoryRepository');
 const InventoryMovementRepository = require('../../../infrastructure/database/sqlite/repositories/InventoryMovementRepository');
 const AdjustStockUseCase = require('../../../application/useCases/inventory/AdjustStockUseCase');
+const AddStockUseCase = require('../../../application/useCases/inventory/AddStockUseCase');
 const { query } = require('../../../infrastructure/database/sqlite/connection');
 const { authMiddleware } = require('../middleware/authMiddleware');
 const { requireRole } = require('../middleware/requireRole');
@@ -22,6 +32,12 @@ const inventoryRepo = new InventoryRepository();
 const inventoryMovementRepo = new InventoryMovementRepository();
 
 const adjustStockUseCase = new AdjustStockUseCase({
+    inventoryRepository: inventoryRepo,
+    inventoryMovementRepository: inventoryMovementRepo,
+});
+
+// ★ NEW v1.10.0: Dedicated restock use case — separate from Adjust (correction).
+const addStockUseCase = new AddStockUseCase({
     inventoryRepository: inventoryRepo,
     inventoryMovementRepository: inventoryMovementRepo,
 });
@@ -350,7 +366,13 @@ router.put('/:id', requireRole(...WRITE_ROLES), invalidateAfterWrite, async (req
             return res.status(403).json({ success: false, message: 'Access denied' });
         }
 
-        const effectiveBase = baseUnit ?? existing.base_unit;
+        // ★ NEW v1.10.1: Base Unit is LOCKED after creation. Reject change, don't silently corrupt history.
+        // Same base unit sent back (e.g. Edit form sends it) is allowed — only a DIFFERENT value is rejected.
+        if (baseUnit !== undefined && baseUnit !== null && String(baseUnit).trim() !== '' && String(baseUnit).trim() !== String(existing.base_unit || '')) {
+            return res.status(400).json({ success: false, message: `Base unit cannot be changed from "${existing.base_unit}" after creation. Create a new item instead.` });
+        }
+
+        const effectiveBase = existing.base_unit;
         if (packs !== undefined) {
           const packError = validatePacks(packs, effectiveBase);
           if (packError) return res.status(400).json({ success: false, message: packError });
@@ -376,7 +398,7 @@ router.put('/:id', requireRole(...WRITE_ROLES), invalidateAfterWrite, async (req
           if (!Number.isFinite(v) || v < 0) return res.status(400).json({ success: false, message: 'Reorder level cannot be negative' });
           updateData.reorder_level = v;
         }
-        if (baseUnit !== undefined) updateData.base_unit = baseUnit;
+        // ★ REMOVED v1.10.1: no longer `if (baseUnit !== undefined) updateData.base_unit = baseUnit;` — locked.
 
         const updated = await inventoryRepo.update(id, updateData);
 
@@ -387,7 +409,7 @@ router.put('/:id', requireRole(...WRITE_ROLES), invalidateAfterWrite, async (req
                     await query(
                         `INSERT INTO inventory_packs (inventory_id, pack_name, multiplier, selling_price) 
                          VALUES ($1, $2, $3, $4)`,
-                        [id, String(pack.packName ?? pack.pack_name).trim(), Number(pack.multiplier), Number(pack.sellingPrice ?? pack.selling_price) || 0]
+                        [id, String(pack.packName ?? pack.pack_name).trim(), Number(pack.sellingPrice ?? pack.selling_price) || 0]
                     );
                 }
             }
@@ -402,6 +424,60 @@ router.put('/:id', requireRole(...WRITE_ROLES), invalidateAfterWrite, async (req
     } catch (error) {
         console.error('❌ Error updating inventory:', error);
         res.status(classifyError(error)).json({ success: false, message: error.message || 'Failed to update inventory item' });
+    }
+});
+
+// ★ NEW v1.10.0: POST /:id/add-stock — dedicated restock for EXISTING item.
+//                Separate from PATCH /:id/stock (Adjust = correction) and POST / (Create item).
+//                Purchase flow: if purchase restocks existing item, it should call THIS, not PATCH /stock.
+//                Safe: additive only, old routes untouched.
+router.post('/:id/add-stock', requireRole(...WRITE_ROLES), invalidateAfterWrite, async (req, res) => {
+    try {
+        const { id } = req.params;
+        const userId = req.user.id;
+        const businessId = req.user.businessId;
+
+        const quantity = Number(req.body?.quantity);
+        const soldUnit = req.body?.soldUnit || null;
+        const costPrice = req.body?.costPrice ?? req.body?.cost_price ?? null;
+        // ★ FIXED v1.10.1: Forward sellingPrice — was dropped in v1.10.0, so New Selling never saved.
+        const sellingPrice = req.body?.sellingPrice ?? req.body?.selling_price ?? null;
+        const reason = req.body?.reason || '';
+        const notes = req.body?.notes || '';
+
+        if (!Number.isFinite(quantity) || quantity <= 0) {
+            return res.status(400).json({ success: false, message: 'Quantity must be greater than 0' });
+        }
+
+        const existing = await inventoryRepo.findById(id);
+        if (!existing) {
+            return res.status(404).json({ success: false, message: 'Inventory item not found' });
+        }
+        if (existing.business_id !== businessId && existing.user_id !== userId) {
+            return res.status(403).json({ success: false, message: 'Access denied' });
+        }
+
+        const result = await addStockUseCase.execute({
+            userId,
+            businessId,
+            inventoryItemId: id,
+            quantity,
+            soldUnit,
+            costPrice,
+            sellingPrice,
+            reason,
+            notes,
+        });
+
+        res.status(200).json({
+            success: true,
+            message: result.message,
+            data: result
+        });
+
+    } catch (error) {
+        console.error('❌ Error adding stock:', error);
+        res.status(classifyError(error)).json({ success: false, message: error.message || 'Failed to add stock' });
     }
 });
 
