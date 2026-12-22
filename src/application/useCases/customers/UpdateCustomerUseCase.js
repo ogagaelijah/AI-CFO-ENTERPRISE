@@ -1,5 +1,12 @@
 // src/application/useCases/customers/UpdateCustomerUseCase.js
-// v1.1.0-prod — Removed taxId.
+// v1.1.1 — M6 gate: type validation + exact duplicate check.
+//          FIX vs v1.1.0-prod:
+//           1. Validate type if provided (same list as Create: CUSTOMER/PATIENT/
+//              CLIENT/TENANT/STUDENT/DONOR). Update previously accepted any string.
+//           2. Duplicate-name check uses findByNameIgnoreCase (exact) instead of
+//              search + limit:10 (partial + could miss duplicate past limit).
+//          Preserves: taxId removal, exists + ownership checks, soft-deleted rows
+//          cannot be updated (findById excludes deleted), updated_at bump via repo.
 
 class UpdateCustomerUseCase {
     constructor({ customerRepository }) {
@@ -25,7 +32,8 @@ class UpdateCustomerUseCase {
             throw new Error('Business ID is required');
         }
 
-        // Check if customer exists
+        // Check if customer exists (excludes soft-deleted — updating a deleted
+        // customer must fail, unlike Delete which is idempotent).
         const existingCustomer = await this.customerRepository.findById(id);
         if (!existingCustomer) {
             throw new Error('Customer not found');
@@ -36,19 +44,23 @@ class UpdateCustomerUseCase {
             throw new Error('Access denied');
         }
 
-        // If name is being changed, check for duplicates
+        // Validate type if provided (same list as Create)
+        if (type !== undefined && type !== null) {
+            const validTypes = ['CUSTOMER', 'PATIENT', 'CLIENT', 'TENANT', 'STUDENT', 'DONOR'];
+            if (!validTypes.includes(type)) {
+                throw new Error(`Invalid type. Must be one of: ${validTypes.join(', ')}`);
+            }
+        }
+
+        // If name is being changed, check for duplicates (exact, case-insensitive)
         if (name && name.trim() !== existingCustomer.name) {
             const trimmedName = name.trim();
-            const existingCustomers = await this.customerRepository.findByBusinessId(businessId, {
-                search: trimmedName,
-                limit: 10,
-            });
+            const duplicate = await this.customerRepository.findByNameIgnoreCase(
+                businessId,
+                trimmedName
+            );
 
-            const duplicate = existingCustomers && existingCustomers.length > 0
-                ? existingCustomers.find(c => c.name.toLowerCase() === trimmedName.toLowerCase() && c.id !== id)
-                : null;
-
-            if (duplicate) {
+            if (duplicate && duplicate.id !== id) {
                 throw new Error(`Customer "${trimmedName}" already exists in this business`);
             }
         }

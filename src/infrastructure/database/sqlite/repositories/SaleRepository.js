@@ -1,10 +1,17 @@
 // src/infrastructure/database/sqlite/repositories/SaleRepository.js
-// v3.6.0 — Adds base_qty, sold_unit, unit_multiplier to create() and _hydrate() for multi-pack tracking.
+// v3.7.0 — M6 gate: offline-replica support.
+//          - NEW findByBusinessIdSince(businessId, since, { limit, offset }) —
+//            incremental pull on updated_at, cursor-safe ORDER BY updated_at ASC, id ASC.
+//          - create() now sets updated_at explicitly (NOW()) — same as inventory/customer update.
+//          - Preserves v3.6.0: base_qty / sold_unit / unit_multiplier in create + _hydrate,
+//            Number() coercion, client_id + findByClientId, pagination, nextSaleNumber,
+//            getStats/getSummary, filters, update (client_id immutable, updated_at bump).
+// v3.6.0 — Adds base_qty, sold_unit, unit_multiplier to create() and _hydrate().
 // v3.5.1 — Fixes clientId camelCase fallback in create(), makes client_id immutable in update().
 // v3.5.0 — Adds client_id support for offline idempotency.
 // v3.4.0 — Adds countByDateRange for accurate report sales counts.
 // v3.3.0 — Adds pagination support: findByBusinessIdPaginated + countByBusinessId.
-// v3.2.0 — Postgres async. Added nextSaleNumber(businessId) for per-business numbering.
+// v3.2.0 — Postgres async. Added nextSaleNumber(businessId).
 
 const BaseRepository = require('./BaseRepository');
 
@@ -25,7 +32,6 @@ class SaleRepository extends BaseRepository {
         }
         return {
             ...row,
-            // ★ FIXED v3.6.0: Force Number() on all decimal fields from Postgres NUMERIC
             quantity: Number(row.quantity) || 0,
             total_price: Number(row.total_price) || 0,
             unit_price: Number(row.unit_price) || 0,
@@ -35,7 +41,6 @@ class SaleRepository extends BaseRepository {
             margin_percentage: Number(row.margin_percentage) || 0,
             amount_paid: Number(row.amount_paid) || 0,
             balance_remaining: Number(row.balance_remaining) || 0,
-            // ★ NEW v3.6.0: Multi-pack fields
             base_qty: Number(row.base_qty) || 0,
             unit_multiplier: Number(row.unit_multiplier) || 1,
             items,
@@ -43,7 +48,6 @@ class SaleRepository extends BaseRepository {
     }
 
     async create(saleData) {
-        // ★ FIXED v3.6.0: Added base_qty, sold_unit, unit_multiplier to the INSERT
         const result = await this._query(
             `INSERT INTO sales (
                 user_id, item_name, quantity, unit_price, total_price,
@@ -51,8 +55,8 @@ class SaleRepository extends BaseRepository {
                 payment_status, amount_paid, balance_remaining, sale_date,
                 unit_cost, cogs, gross_profit, margin_percentage,
                 items, invoice_no, notes, client_id,
-                base_qty, sold_unit, unit_multiplier
-            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24)
+                base_qty, sold_unit, unit_multiplier, updated_at
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, NOW())
             RETURNING id`,
             [
                 saleData.userId ?? saleData.user_id ?? null,
@@ -76,7 +80,6 @@ class SaleRepository extends BaseRepository {
                 saleData.invoice_no ?? saleData.invoiceNo ?? null,
                 saleData.notes || null,
                 saleData.client_id ?? saleData.clientId ?? null,
-                // ★ NEW v3.6.0: Multi-pack fields
                 saleData.base_qty ?? saleData.baseQty ?? 0,
                 saleData.sold_unit ?? saleData.soldUnit ?? 'Piece',
                 saleData.unit_multiplier ?? saleData.unitMultiplier ?? 1,
@@ -97,6 +100,20 @@ class SaleRepository extends BaseRepository {
             [businessId, clientId]
         );
         return this._hydrate(result.rows[0] || null);
+    }
+
+    // ★ NEW v3.7.0 — incremental pull for offline replica.
+    //   Cursor-safe ordering (updated_at, id) on ties. Matches since on updated_at
+    //   (mutation time), NOT sale_date (business date).
+    async findByBusinessIdSince(businessId, since, { limit = 500, offset = 0 } = {}) {
+        const result = await this._query(
+            `SELECT * FROM sales
+             WHERE business_id = $1 AND updated_at > $2
+             ORDER BY updated_at ASC, id ASC
+             LIMIT $3 OFFSET $4`,
+            [businessId, since, limit, offset]
+        );
+        return result.rows.map(row => this._hydrate(row));
     }
 
     async findByBusinessId(businessId) {

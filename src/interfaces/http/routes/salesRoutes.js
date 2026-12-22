@@ -1,12 +1,19 @@
 // src/interfaces/http/routes/salesRoutes.js
-// v3.1.2 — Only fix: POST error classification. Validation errors now return 400, not 500.
-//          FIX v3.1.2: Added classifyError(). Pack not found / invalid / required / must be / cannot → 400.
-//                      Insufficient stock → 409 (kept). Access denied → 403. Everything else → 500.
-// v3.1.1 — Removes frontend math vars. Fixes unitPrice mapping so null passes through correctly.
-//          FIX v3.1.1: Forwards soldUnit to UseCase (was dropped, broke Telegram / single-item Carton sales).
-//          FIX v3.1.1: effectiveSoldUnit fallback = req.body.soldUnit ?? items[0].soldUnit ?? 'Piece'.
-// v3.1.0 — Removes frontend math vars. Fixes unitPrice mapping so null passes through correctly.
-// v3.0.1 — Fixes success shape, UUID-aware GET /:id, clientId fallback, safe error check.
+// v3.1.5 — M6 gate: offline-replica support.
+//          - GET /: ?since= → bypass cache, incremental pull by updated_at (cursor-safe order
+//                   updated_at ASC, id ASC), returns data { sales, hasMore } + serverTime.
+//                   Without since → existing cached paginated path unchanged.
+//          - Preserves v3.1.4: classifyError matches UNIQUE constraint / duplicate key.
+//          - Preserves v3.1.3: clientId precedence clientId ?? client_id ?? id; 409 errorCode
+//            split (INSUFFICIENT_STOCK only when message is stock, else DUPLICATE).
+//          - Preserves v3.1.2: classifyError; 400 validation, 409 stock, 403, 404.
+//          - Preserves v3.1.1: soldUnit forwarded; effectiveSoldUnit fallback.
+// v3.1.4 — Only fix: classifyError now matches UNIQUE constraint failures.
+// v3.1.3 — clientId precedence + 409 errorCode accuracy.
+// v3.1.2 — Added classifyError.
+// v3.1.1 — Removes frontend math vars. Forwards soldUnit. effectiveSoldUnit fallback.
+// v3.1.0 — Removes frontend math vars. unitPrice null passes through.
+// v3.0.1 — Success shape, UUID-aware GET /:id, clientId fallback, safe error check.
 
 const express = require('express');
 const router = express.Router();
@@ -47,11 +54,13 @@ router.use(authMiddleware);
 
 const SALES_CACHE_TTL_MS = 30_000;
 
-// ★ FIXED v3.1.2: Classify POST errors so validation → 400, not 500.
+// ★ FIXED v3.1.2 + v3.1.4: Classify POST errors so validation → 400, not 500.
+// v3.1.4: duplicate branch now also matches UNIQUE constraint / duplicate key,
+// so a race duplicate that the UseCase re-throws becomes 409 DUPLICATE, not 500.
 function classifyError(error) {
   const msg = String(error?.message || '');
   if (/insufficient stock|out of stock/i.test(msg)) return 409;
-  if (/already exists|duplicate/i.test(msg)) return 409;
+  if (/already exists|duplicate|UNIQUE constraint|duplicate key/i.test(msg)) return 409;
   if (/access denied|forbidden|permission/i.test(msg)) return 403;
   if (/not found|does not exist/i.test(msg)) return 404;
   if (/required|invalid|must be|cannot|exceed|only whitespace|minLength|too long|not found for/i.test(msg)) return 400;
@@ -59,13 +68,31 @@ function classifyError(error) {
 }
 
 // =============================================
-// GET /api/sales?page=1&limit=50
+// GET /api/sales?page=1&limit=50  (or ?since=… for sync)
 // =============================================
 router.get('/', async (req, res) => {
     try {
         const businessId = req.user.businessId;
         if (!businessId) {
             return res.status(400).json({ success: false, message: 'Business context missing' });
+        }
+
+        // ★ M6: sync path — since present → bypass cache, incremental pull on updated_at.
+        if (req.query.since) {
+            const since = req.query.since;
+            const limit = parseInt(req.query.limit) || 500;
+            const offset = parseInt(req.query.offset) || 0;
+
+            const sales = await saleRepo.findByBusinessIdSince(businessId, since, { limit, offset });
+
+            return res.json({
+                success: true,
+                data: {
+                    sales: sales || [],
+                    hasMore: (sales || []).length === limit,
+                },
+                serverTime: new Date().toISOString(),
+            });
         }
 
         const { page, limit, offset } = parsePagination(req.query);
@@ -117,8 +144,8 @@ router.post(
                 return res.status(400).json({ success: false, message: 'Business context missing' });
             }
 
-            // ★ FIXED: Accept id / clientId / client_id from any client (web, mobile, offline sync)
-            const clientId = req.body.id ?? req.body.clientId ?? req.body.client_id ?? null;
+            // ★ FIXED v3.1.3: Accept clientId / client_id / id — explicit clientId FIRST.
+            const clientId = req.body.clientId ?? req.body.client_id ?? req.body.id ?? null;
 
             const {
                 itemName,
@@ -136,13 +163,9 @@ router.post(
                 items = [],
                 notes = '',
                 dueDays = null,
-                // ★ FIXED v3.1.1: Forward soldUnit. Was dropped in v3.0.1 / v3.1.0.
-                // Top-level soldUnit is used by single-item / Telegram path. Multi-item path uses items[].soldUnit.
                 soldUnit = 'Piece',
             } = req.body;
 
-            // ★ FIXED v3.1.1: If client sent only items[0].soldUnit (no top-level), use that for single-item fallback.
-            // Web multi-item is unaffected — UseCase multi-path reads soldUnit from each item.
             const effectiveSoldUnit = req.body.soldUnit ?? (items.length > 0 ? items[0]?.soldUnit : 'Piece') ?? soldUnit;
 
             const result = await recordSaleUseCase.execute({
@@ -151,7 +174,6 @@ router.post(
                 businessId,
                 itemName,
                 quantity: quantity || (items.length > 0 ? items[0]?.quantity : 0),
-                // ★ FIXED: Pass unitPrice exactly as sent (null is valid), or fall back to item sellingPrice
                 unitPrice: unitPrice !== undefined ? unitPrice : (items.length > 0 ? items[0]?.sellingPrice : undefined),
                 customerName,
                 customerPhone,
@@ -165,10 +187,7 @@ router.post(
                 items,
                 notes: notes || '',
                 dueDays,
-                // ★ FIXED v3.1.1: Pass soldUnit through. No hardcoded 'Piece' in UseCase.
                 soldUnit: effectiveSoldUnit,
-                // Note: totalCost, totalRevenue, totalProfit are explicitly NOT passed.
-                // Frontend sends only intent + sellingPrice override. Backend resolves multiplier + cost + totals.
             });
 
             if (result.isDuplicate) {
@@ -193,7 +212,6 @@ router.post(
         } catch (error) {
             console.error('[salesRoutes] POST error:', error.message);
 
-            // ★ FIXED v3.1.2: Use classifyError — validation → 400, stock → 409, not 500.
             if (error.message?.includes('Insufficient stock') || error.message?.includes('out of stock')) {
                 return res.status(409).json({
                     success: false,
@@ -203,7 +221,10 @@ router.post(
             }
 
             const status = classifyError(error);
-            const errorCode = status === 409 ? 'INSUFFICIENT_STOCK' : undefined;
+            const isStock = /insufficient stock|out of stock/i.test(error.message || '');
+            const errorCode = status === 409 && isStock ? 'INSUFFICIENT_STOCK'
+                : status === 409 ? 'DUPLICATE'
+                : undefined;
             res.status(status).json({
                 success: false,
                 message: error.message || 'Failed to record sale',

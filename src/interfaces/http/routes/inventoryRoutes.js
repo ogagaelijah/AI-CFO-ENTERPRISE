@@ -1,20 +1,15 @@
 // src/interfaces/http/routes/inventoryRoutes.js
-// v1.10.1-prod — FIX: POST /:id/add-stock now forwards sellingPrice to AddStockUseCase v1.1.0.
-//               Without this, New Selling Price from RestockModal was dropped — Cost could
-//               exceed Selling with no Selling update. Backend guard in UseCase now reachable.
-//               FIX: PUT /:id now REJECTS base_unit change. Base Unit is locked after creation.
-//                    Restock / Adjust never change it either. Change base unit = create new item.
-//               Preserves v1.10.0: POST / (create) + PATCH /:id/stock (adjust) untouched.
-// v1.10.0-prod — Adds POST /:id/add-stock via AddStockUseCase v1.0.0 (dedicated restock for EXISTING item).
-//               ADDITIVE ONLY: POST / (create) + PATCH /:id/stock (adjust) untouched — purchase flow NOT broken.
-//               Purchase restock: old PATCH /stock still works. New POST /:id/add-stock logs IN / PURCHASE.
-// v1.9.1-prod — Routes PATCH /stock through AdjustStockUseCase to resolve soldUnit multipliers.
-//               FIX v1.9.1: POST/PUT accept BOTH camelCase (baseUnit/costPrice) AND snake_case (base_unit/cost_price) — Inventory.jsx v1.5.0 sends snake_case.
-//               FIX v1.9.1: POST/PUT coerce quantity/cost/selling to Number and validate finite + >= 0.
-//               FIX v1.9.1: POST/PUT validate packs: name, multiplier > 0, no duplicate, no pack == base unit, selling_price >= 0.
-//               FIX v1.9.1: GET /:id normalizes pack multiplier/selling_price to Number like attachPacks.
-// v1.9.0-prod — Routes PATCH /stock through AdjustStockUseCase to resolve soldUnit multipliers.
-// v1.8.0-prod — Fixes PATCH /stock string concatenation bug. Allows decimals.
+// v1.10.4-prod — M6 gate: offline-replica support.
+//               FIX vs v1.10.3:
+//                1. POST race detection uses repo _conflict flag (v3.1.1), NOT
+//                   created_at < requestStart. v1.10.3 captured requestStart AFTER
+//                   create, so isRaceConflict was almost never true → duplicate
+//                   packs + duplicate OPENING movement on a true race.
+//                2. GET ?since= returns hasMore (rawItems.length === limit) so
+//                   mobile knows when to fetch next page.
+//               Preserves v1.10.3: POST fast-path 200 duplicate, name-guard only
+//               when no clientId, GET since + serverTime, DELETE softDelete idempotent,
+//               PUT / PATCH / add-stock / summary / low-stock / GET /:id unchanged.
 
 const express = require('express');
 const router = express.Router();
@@ -36,7 +31,6 @@ const adjustStockUseCase = new AdjustStockUseCase({
     inventoryMovementRepository: inventoryMovementRepo,
 });
 
-// ★ NEW v1.10.0: Dedicated restock use case — separate from Adjust (correction).
 const addStockUseCase = new AddStockUseCase({
     inventoryRepository: inventoryRepo,
     inventoryMovementRepository: inventoryMovementRepo,
@@ -67,7 +61,6 @@ async function writeMovementSafe(payload) {
     }
 }
 
-// ★ FIXED v1.9.1: Shared pack validation for POST + PUT. Backend is truth, frontend can be bypassed.
 function validatePacks(packs, baseUnit) {
   if (!Array.isArray(packs)) return 'Packs must be an array';
   const seen = new Set();
@@ -122,10 +115,35 @@ async function attachPacks(items) {
 router.get('/', async (req, res) => {
     try {
         const businessId = req.user.businessId;
-        const { search, lowStock = 'false' } = req.query;
+        const { search, lowStock = 'false', since, includeDeleted } = req.query;
 
         if (!businessId) {
             return res.status(400).json({ success: false, message: 'Business context required' });
+        }
+
+        // ★ M6: sync path — since present → bypass cache, include tombstones by default, no summary.
+        if (since) {
+            const limit = parseInt(req.query.limit) || 500;
+            const offset = parseInt(req.query.offset) || 0;
+
+            const rawItems = await inventoryRepo.findByBusinessId(businessId, {
+                since,
+                includeDeleted: includeDeleted === 'false' ? false : true,
+                search: (search || '').trim() || undefined,
+                limit,
+                offset,
+            });
+
+            const items = await attachPacks(rawItems || []);
+
+            // ★ v1.10.4 FIX: hasMore so mobile knows when to fetch next page.
+            // Full page => maybe more. Short page => done.
+            return res.json({
+                success: true,
+                data: items,
+                hasMore: (rawItems || []).length === limit,
+                serverTime: new Date().toISOString(),
+            });
         }
 
         const { page, limit, offset } = parsePagination(req.query);
@@ -232,7 +250,6 @@ router.get('/:id', async (req, res) => {
         }
 
         const packsResult = await query('SELECT * FROM inventory_packs WHERE inventory_id = $1', [id]);
-        // ★ FIXED v1.9.1: Normalize like attachPacks — was raw strings before.
         item.packs = (packsResult.rows || []).map(normalizePackRow);
 
         res.json({ success: true, data: item });
@@ -247,7 +264,6 @@ router.post('/', requireRole(...WRITE_ROLES), invalidateAfterWrite, async (req, 
     try {
         const userId = req.user.id;
         const businessId = req.user.businessId;
-        // ★ FIXED v1.9.1: Accept BOTH camelCase and snake_case (Inventory.jsx v1.5.0 sends snake_case).
         const itemName = req.body.itemName ?? req.body.item_name;
         const quantity = Number(req.body.quantity);
         const costPrice = Number(req.body.costPrice ?? req.body.cost_price);
@@ -256,9 +272,27 @@ router.post('/', requireRole(...WRITE_ROLES), invalidateAfterWrite, async (req, 
         const baseUnit = req.body.baseUnit ?? req.body.base_unit ?? 'Piece';
         const packs = req.body.packs || [];
 
+        // ★ M6: idempotency key — clientId / client_id ONLY (never req.body.id).
+        const clientId = req.body.clientId ?? req.body.client_id ?? null;
+
         if (!businessId) {
             return res.status(400).json({ success: false, message: 'Business context required' });
         }
+
+        // ★ M6: idempotent fast path — retried offline create returns existing item (with packs).
+        if (clientId) {
+            const byClient = await inventoryRepo.findByClientId(businessId, clientId);
+            if (byClient) {
+                const items = await attachPacks([byClient]);
+                return res.status(200).json({
+                    success: true,
+                    message: 'Inventory item already exists (idempotent sync)',
+                    data: items[0],
+                    isDuplicate: true,
+                });
+            }
+        }
+
         if (!itemName || String(itemName).trim().length < 2) {
             return res.status(400).json({ success: false, message: 'Item name must be at least 2 characters' });
         }
@@ -280,13 +314,16 @@ router.post('/', requireRole(...WRITE_ROLES), invalidateAfterWrite, async (req, 
             return res.status(400).json({ success: false, message: packError });
         }
 
-        const existing = await inventoryRepo.findByNameIgnoreCase(businessId, itemName);
-        if (existing) {
-            return res.status(400).json({
-                success: false,
-                message: `"${itemName}" already exists in inventory`,
-                data: existing
-            });
+        // ★ M6: name-duplicate guard ONLY when no clientId.
+        if (!clientId) {
+            const existing = await inventoryRepo.findByNameIgnoreCase(businessId, itemName);
+            if (existing) {
+                return res.status(400).json({
+                    success: false,
+                    message: `"${itemName}" already exists in inventory`,
+                    data: existing
+                });
+            }
         }
 
         const newItem = await inventoryRepo.create({
@@ -298,8 +335,25 @@ router.post('/', requireRole(...WRITE_ROLES), invalidateAfterWrite, async (req, 
             selling_price: sellingPrice,
             last_purchase_cost: costPrice,
             reorder_level: reorderLevel,
-            base_unit: baseUnit
+            base_unit: baseUnit,
+            clientId,
         });
+
+        // ★ v1.10.4 FIX: use repo _conflict flag, NOT created_at heuristic.
+        // v1.10.3 captured requestStart AFTER create, so race was never detected.
+        // _conflict is non-enumerable, set only on ON CONFLICT path in repo v3.1.1.
+        // Read it BEFORE any spread / attachPacks (spread drops non-enumerable props).
+        const isRaceConflict = newItem && newItem._conflict === true;
+
+        if (isRaceConflict) {
+            const items = await attachPacks([newItem]);
+            return res.status(200).json({
+                success: true,
+                message: 'Inventory item already exists (idempotent sync)',
+                data: items[0],
+                isDuplicate: true,
+            });
+        }
 
         if (packs && packs.length > 0) {
             for (const pack of packs) {
@@ -350,7 +404,6 @@ router.put('/:id', requireRole(...WRITE_ROLES), invalidateAfterWrite, async (req
         const { id } = req.params;
         const userId = req.user.id;
         const businessId = req.user.businessId;
-        // ★ FIXED v1.9.1: Accept BOTH camelCase and snake_case.
         const itemName = req.body.itemName ?? req.body.item_name;
         const costPrice = req.body.costPrice ?? req.body.cost_price;
         const sellingPrice = req.body.sellingPrice ?? req.body.selling_price;
@@ -366,8 +419,6 @@ router.put('/:id', requireRole(...WRITE_ROLES), invalidateAfterWrite, async (req
             return res.status(403).json({ success: false, message: 'Access denied' });
         }
 
-        // ★ NEW v1.10.1: Base Unit is LOCKED after creation. Reject change, don't silently corrupt history.
-        // Same base unit sent back (e.g. Edit form sends it) is allowed — only a DIFFERENT value is rejected.
         if (baseUnit !== undefined && baseUnit !== null && String(baseUnit).trim() !== '' && String(baseUnit).trim() !== String(existing.base_unit || '')) {
             return res.status(400).json({ success: false, message: `Base unit cannot be changed from "${existing.base_unit}" after creation. Create a new item instead.` });
         }
@@ -398,7 +449,6 @@ router.put('/:id', requireRole(...WRITE_ROLES), invalidateAfterWrite, async (req
           if (!Number.isFinite(v) || v < 0) return res.status(400).json({ success: false, message: 'Reorder level cannot be negative' });
           updateData.reorder_level = v;
         }
-        // ★ REMOVED v1.10.1: no longer `if (baseUnit !== undefined) updateData.base_unit = baseUnit;` — locked.
 
         const updated = await inventoryRepo.update(id, updateData);
 
@@ -409,7 +459,7 @@ router.put('/:id', requireRole(...WRITE_ROLES), invalidateAfterWrite, async (req
                     await query(
                         `INSERT INTO inventory_packs (inventory_id, pack_name, multiplier, selling_price) 
                          VALUES ($1, $2, $3, $4)`,
-                        [id, String(pack.packName ?? pack.pack_name).trim(), Number(pack.sellingPrice ?? pack.selling_price) || 0]
+                        [id, String(pack.packName ?? pack.pack_name).trim(), Number(pack.multiplier), Number(pack.sellingPrice ?? pack.selling_price) || 0]
                     );
                 }
             }
@@ -427,10 +477,6 @@ router.put('/:id', requireRole(...WRITE_ROLES), invalidateAfterWrite, async (req
     }
 });
 
-// ★ NEW v1.10.0: POST /:id/add-stock — dedicated restock for EXISTING item.
-//                Separate from PATCH /:id/stock (Adjust = correction) and POST / (Create item).
-//                Purchase flow: if purchase restocks existing item, it should call THIS, not PATCH /stock.
-//                Safe: additive only, old routes untouched.
 router.post('/:id/add-stock', requireRole(...WRITE_ROLES), invalidateAfterWrite, async (req, res) => {
     try {
         const { id } = req.params;
@@ -440,7 +486,6 @@ router.post('/:id/add-stock', requireRole(...WRITE_ROLES), invalidateAfterWrite,
         const quantity = Number(req.body?.quantity);
         const soldUnit = req.body?.soldUnit || null;
         const costPrice = req.body?.costPrice ?? req.body?.cost_price ?? null;
-        // ★ FIXED v1.10.1: Forward sellingPrice — was dropped in v1.10.0, so New Selling never saved.
         const sellingPrice = req.body?.sellingPrice ?? req.body?.selling_price ?? null;
         const reason = req.body?.reason || '';
         const notes = req.body?.notes || '';
@@ -534,7 +579,7 @@ router.delete('/:id', requireRole(...WRITE_ROLES), invalidateAfterWrite, async (
         const userId = req.user.id;
         const businessId = req.user.businessId;
 
-        const existing = await inventoryRepo.findById(id);
+        const existing = await inventoryRepo.findById(id, { includeDeleted: true });
         if (!existing) {
             return res.status(404).json({ success: false, message: 'Inventory item not found' });
         }
@@ -542,7 +587,18 @@ router.delete('/:id', requireRole(...WRITE_ROLES), invalidateAfterWrite, async (
             return res.status(403).json({ success: false, message: 'Access denied' });
         }
 
-        await inventoryRepo.delete(id);
+        if (existing.deleted_at) {
+            return res.json({
+                success: true,
+                message: 'Inventory item already deleted',
+                isDuplicate: true,
+            });
+        }
+
+        const deleted = await inventoryRepo.softDelete(id);
+        if (!deleted) {
+            return res.status(404).json({ success: false, message: 'Inventory item not found' });
+        }
 
         res.json({ success: true, message: 'Inventory item deleted successfully' });
 

@@ -1,5 +1,9 @@
 // src/domain/entities/Customer.js
-// v1.1.0-prod — Removed taxId. Added DONOR display type.
+// v1.2.0 — M6 gate: carry clientId + deletedAt through domain layer.
+//          FIX vs v1.1.0: constructor + toJSON now include clientId + deletedAt.
+//          Without this, CreateCustomerUseCase passes clientId but entity drops it,
+//          repo stores client_id = NULL, unique index never applies, retries duplicate.
+//          Preserves: taxId removal, DONOR type, getDisplayType, updateContact.
 
 class Customer {
     constructor({
@@ -12,6 +16,8 @@ class Customer {
         type = 'CUSTOMER', // CUSTOMER, PATIENT, CLIENT, TENANT, STUDENT, DONOR
         notes = '',
         metadata = {},
+        clientId = null,
+        deletedAt = null,
         createdAt = new Date(),
         updatedAt = new Date(),
     }) {
@@ -24,6 +30,8 @@ class Customer {
         this.type = type;
         this.notes = notes;
         this.metadata = metadata;
+        this.clientId = clientId;
+        this.deletedAt = deletedAt;
         this.createdAt = createdAt;
         this.updatedAt = updatedAt;
     }
@@ -59,6 +67,8 @@ class Customer {
             type: this.type,
             notes: this.notes,
             metadata: this.metadata,
+            clientId: this.clientId,
+            deletedAt: this.deletedAt,
             createdAt: this.createdAt,
             updatedAt: this.updatedAt,
         };

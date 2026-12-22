@@ -1,6 +1,12 @@
 // src/infrastructure/database/sqlite/repositories/InventoryRepository.js
-// v3.0.2-prod — Merges v2.6.1 fixes (reorder 0, per-item low stock, NaN guards) with the Truth Engine.
-//               Includes resolveSalePricing, findPacksByInventoryId, round2, round3.
+// v3.1.1 — M6 gate: offline-replica support.
+//          FIX vs v3.1.0: create() signals conflict explicitly — on ON CONFLICT path the
+//          returned existing row carries a non-enumerable `_conflict: true` flag, so the
+//          route can branch deterministically (no timestamp heuristic). Industry standard:
+//          the store tells the caller "this was a conflict return", the caller does not guess.
+//          Preserves v3.1.0: client_id, ON CONFLICT DO NOTHING, findByClientId, deleted_at
+//          filters everywhere, since + cursor order, softDelete, aggregates excluding deleted,
+//          resolveSalePricing excludes deleted (deleted items can't be sold).
 
 const BaseRepository = require('./BaseRepository');
 
@@ -24,13 +30,15 @@ class InventoryRepository extends BaseRepository {
         const sellingPrice = toNumberOrThrow(inventoryData.selling_price ?? inventoryData.sellingPrice ?? 0, 'selling_price');
         const lastPurchaseCost = toNumberOrThrow(inventoryData.last_purchase_cost ?? inventoryData.lastPurchaseCost ?? costPrice, 'last_purchase_cost');
         const reorderLevel = toNumberOrThrow(inventoryData.reorder_level ?? inventoryData.reorderLevel ?? 5, 'reorder_level');
+        const clientId = inventoryData.clientId ?? inventoryData.client_id ?? null;
 
         const result = await this._query(
             `INSERT INTO inventory (
                 user_id, business_id, item_name, quantity,
                 cost_price, selling_price, last_purchase_cost, reorder_level,
-                base_unit
-            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+                base_unit, client_id
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+            ON CONFLICT DO NOTHING
             RETURNING id`,
             [
                 inventoryData.userId ?? inventoryData.user_id ?? null,
@@ -42,13 +50,41 @@ class InventoryRepository extends BaseRepository {
                 round2(lastPurchaseCost),
                 round3(reorderLevel),
                 inventoryData.base_unit || inventoryData.baseUnit || 'Piece',
+                clientId,
             ]
         );
-        return this.findById(result.rows[0].id);
+
+        // ON CONFLICT hit -> RETURNING empty -> return existing row by client_id, flagged as conflict.
+        if (!result.rows[0]) {
+            const businessId = inventoryData.businessId ?? inventoryData.business_id ?? null;
+            if (clientId) {
+                const existing = await this.findByClientId(businessId, clientId);
+                if (existing) {
+                    // ★ M6 v3.1.1: explicit conflict signal (non-enumerable so it never leaks into JSON/responses).
+                    Object.defineProperty(existing, '_conflict', {
+                        value: true, enumerable: false, configurable: true,
+                    });
+                    return existing;
+                }
+            }
+            throw new Error('Failed to create inventory item');
+        }
+        return this.findById(result.rows[0].id, { includeDeleted: true });
     }
 
-    async findById(id) {
-        const result = await this._query('SELECT * FROM inventory WHERE id = $1', [id]);
+    async findByClientId(businessId, clientId) {
+        if (!clientId) return null;
+        const result = await this._query(
+            'SELECT * FROM inventory WHERE business_id = $1 AND client_id = $2 LIMIT 1',
+            [businessId, clientId]
+        );
+        return result.rows[0] || null;
+    }
+
+    async findById(id, options = {}) {
+        let query = 'SELECT * FROM inventory WHERE id = $1';
+        if (!options.includeDeleted) query += ' AND deleted_at IS NULL';
+        const result = await this._query(query, [id]);
         return result.rows[0] || null;
     }
 
@@ -57,12 +93,25 @@ class InventoryRepository extends BaseRepository {
         const params = [businessId];
         let i = 2;
 
+        if (!options.includeDeleted) {
+            query += ' AND deleted_at IS NULL';
+        }
+
+        if (options.since) {
+            query += ` AND updated_at > $${i++}`;
+            params.push(options.since);
+        }
+
         if (options.search) {
             query += ` AND LOWER(TRIM(item_name)) LIKE LOWER($${i++})`;
             params.push(`%${String(options.search).trim()}%`);
         }
 
-        query += ' ORDER BY item_name ASC';
+        if (options.since) {
+            query += ' ORDER BY updated_at ASC, id ASC';
+        } else {
+            query += ' ORDER BY item_name ASC';
+        }
 
         if (options.limit) {
             query += ` LIMIT $${i++}`;
@@ -79,7 +128,7 @@ class InventoryRepository extends BaseRepository {
 
     async findByUserId(userId) {
         const result = await this._query(
-            'SELECT * FROM inventory WHERE user_id = $1 ORDER BY item_name ASC',
+            'SELECT * FROM inventory WHERE user_id = $1 AND deleted_at IS NULL ORDER BY item_name ASC',
             [userId]
         );
         return result.rows;
@@ -87,7 +136,7 @@ class InventoryRepository extends BaseRepository {
 
     async findByName(businessId, itemName) {
         const result = await this._query(
-            'SELECT * FROM inventory WHERE business_id = $1 AND LOWER(TRIM(item_name)) = LOWER(TRIM($2))',
+            'SELECT * FROM inventory WHERE business_id = $1 AND LOWER(TRIM(item_name)) = LOWER(TRIM($2)) AND deleted_at IS NULL',
             [businessId, String(itemName || '')]
         );
         return result.rows[0] || null;
@@ -95,7 +144,7 @@ class InventoryRepository extends BaseRepository {
 
     async findByNameIgnoreCase(businessId, itemName) {
         const result = await this._query(
-            'SELECT * FROM inventory WHERE business_id = $1 AND LOWER(TRIM(item_name)) = LOWER(TRIM($2))',
+            'SELECT * FROM inventory WHERE business_id = $1 AND LOWER(TRIM(item_name)) = LOWER(TRIM($2)) AND deleted_at IS NULL',
             [businessId, String(itemName || '')]
         );
         return result.rows[0] || null;
@@ -104,7 +153,8 @@ class InventoryRepository extends BaseRepository {
     async searchByName(businessId, searchTerm) {
         const result = await this._query(
             `SELECT * FROM inventory
-             WHERE business_id = $1 AND LOWER(TRIM(item_name)) LIKE LOWER($2)
+             WHERE business_id = $1 AND deleted_at IS NULL
+               AND LOWER(TRIM(item_name)) LIKE LOWER($2)
              ORDER BY item_name ASC`,
             [businessId, `%${String(searchTerm || '').trim()}%`]
         );
@@ -125,7 +175,7 @@ class InventoryRepository extends BaseRepository {
           const t = Number(threshold);
           const result = await this._query(
               `SELECT * FROM inventory
-               WHERE business_id = $1 AND quantity <= $2
+               WHERE business_id = $1 AND deleted_at IS NULL AND quantity <= $2
                ORDER BY quantity ASC`,
               [businessId, t]
           );
@@ -133,7 +183,8 @@ class InventoryRepository extends BaseRepository {
         }
         const result = await this._query(
             `SELECT * FROM inventory
-             WHERE business_id = $1 AND quantity <= COALESCE(reorder_level, 5)
+             WHERE business_id = $1 AND deleted_at IS NULL
+               AND quantity <= COALESCE(reorder_level, 5)
              ORDER BY quantity ASC`,
             [businessId]
         );
@@ -191,7 +242,7 @@ class InventoryRepository extends BaseRepository {
         values.push(id);
 
         const result = await this._query(
-            `UPDATE inventory SET ${fields.join(', ')} WHERE id = $${i}`,
+            `UPDATE inventory SET ${fields.join(', ')} WHERE id = $${i} AND deleted_at IS NULL`,
             values
         );
 
@@ -249,7 +300,7 @@ class InventoryRepository extends BaseRepository {
         if (!inventoryId) throw new Error('Inventory ID is required for pricing');
 
         const result = await this._query(
-            'SELECT * FROM inventory WHERE id = $1 AND business_id = $2',
+            'SELECT * FROM inventory WHERE id = $1 AND business_id = $2 AND deleted_at IS NULL',
             [inventoryId, businessId]
         );
         const item = result.rows[0];
@@ -321,14 +372,15 @@ class InventoryRepository extends BaseRepository {
                 COALESCE(SUM(quantity * (selling_price - cost_price)), 0) as total_profit,
                 COUNT(CASE WHEN quantity <= COALESCE(reorder_level, 5) THEN 1 END)::int as low_stock_count
              FROM inventory
-             WHERE business_id = $1`,
+             WHERE business_id = $1 AND deleted_at IS NULL`,
             [businessId]
         );
 
         const lowStockResult = await this._query(
             `SELECT id, item_name, quantity, COALESCE(reorder_level, 5) as reorder_level, base_unit
              FROM inventory
-             WHERE business_id = $1 AND quantity <= COALESCE(reorder_level, 5)
+             WHERE business_id = $1 AND deleted_at IS NULL
+               AND quantity <= COALESCE(reorder_level, 5)
              ORDER BY quantity ASC
              LIMIT 20`,
             [businessId]
@@ -359,7 +411,7 @@ class InventoryRepository extends BaseRepository {
                 COALESCE(SUM(quantity * selling_price), 0) as total_selling,
                 COALESCE(SUM(quantity * (selling_price - cost_price)), 0) as total_profit
              FROM inventory
-             WHERE business_id = $1`,
+             WHERE business_id = $1 AND deleted_at IS NULL`,
             [businessId]
         );
         const r = result.rows[0] || {};
@@ -380,16 +432,15 @@ class InventoryRepository extends BaseRepository {
                     ELSE 0
                 END as profit_margin
              FROM inventory
-             WHERE business_id = $1
+             WHERE business_id = $1 AND deleted_at IS NULL
              ORDER BY item_name ASC`,
             [businessId]
         );
         return result.rows;
     }
 
-    async findByIdWithProfit(id) {
-        const result = await this._query(
-            `SELECT
+    async findByIdWithProfit(id, options = {}) {
+        let query = `SELECT
                 *,
                 (selling_price - cost_price) as profit_per_item,
                 CASE
@@ -397,10 +448,19 @@ class InventoryRepository extends BaseRepository {
                     ELSE 0
                 END as profit_margin
              FROM inventory
-             WHERE id = $1`,
+             WHERE id = $1`;
+        if (!options.includeDeleted) query += ' AND deleted_at IS NULL';
+        const result = await this._query(query, [id]);
+        return result.rows[0] || null;
+    }
+
+    // Soft delete — sets deleted_at, bumps updated_at. Preferred over hard delete.
+    async softDelete(id) {
+        const result = await this._query(
+            'UPDATE inventory SET deleted_at = NOW(), updated_at = NOW() WHERE id = $1 AND deleted_at IS NULL',
             [id]
         );
-        return result.rows[0] || null;
+        return result.rowCount > 0;
     }
 
     async delete(id) {
@@ -409,7 +469,7 @@ class InventoryRepository extends BaseRepository {
     }
 
     async countByBusinessId(businessId, filters = {}) {
-        let query = 'SELECT COUNT(*)::int as count FROM inventory WHERE business_id = $1';
+        let query = 'SELECT COUNT(*)::int as count FROM inventory WHERE business_id = $1 AND deleted_at IS NULL';
         const params = [businessId];
         let i = 2;
 
