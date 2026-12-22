@@ -1,7 +1,10 @@
 // src/interfaces/http/routes/customerRoutes.js
-// v1.4.1-prod — Error classification: user errors return 400/404/409, not 500.
-// v1.4.0-prod — Write routes require OWNER/ADMIN/MANAGER/CASHIER.
-// v1.3.0-prod — GET / pagination standardized.
+// v1.5.1 — M6 gate: offline-replica support.
+//          FIX vs v1.5.0: POST reads clientId ONLY from clientId / client_id.
+//          Removed `?? req.body.id` fallback — `id` is server DB id, NOT an
+//          idempotency key. Using it could return the wrong customer as duplicate.
+//          Preserves v1.5.0: POST isDuplicate -> 200 else 201, GET ?since= bypasses
+//          cache + returns serverTime, DELETE via softDelete UseCase.
 
 const express = require('express');
 const router = express.Router();
@@ -51,10 +54,33 @@ function classifyError(error) {
 router.get('/', async (req, res) => {
     try {
         const businessId = req.user.businessId || req.query.businessId;
-        const { search, type } = req.query;
+        const { search, type, since, includeDeleted } = req.query;
 
         if (!businessId) {
             return res.status(400).json({ success: false, message: 'Business ID is required' });
+        }
+
+        // ★ M6: sync path — since present → bypass cache, pass since + includeDeleted.
+        if (since) {
+            const limit = parseInt(req.query.limit) || 500;
+            const offset = parseInt(req.query.offset) || 0;
+
+            const result = await getCustomersUseCase.execute({
+                businessId,
+                limit,
+                offset,
+                search: search || null,
+                type: type || null,
+                since,
+                includeDeleted: includeDeleted === undefined
+                    ? undefined
+                    : includeDeleted === 'true',
+            });
+
+            return res.json({
+                ...result,
+                serverTime: new Date().toISOString(),
+            });
         }
 
         const { page, limit, offset } = parsePagination(req.query);
@@ -159,11 +185,27 @@ router.post('/', requireRole(...WRITE_ROLES), invalidateAfterWrite, async (req, 
 
         const { name, phone, email, address, type, notes, metadata } = req.body;
 
+        // ★ v1.5.1 FIX: accept clientId / client_id ONLY. Never req.body.id —
+        // id is server DB id, not an idempotency key.
+        const clientId = req.body.clientId ?? req.body.client_id ?? null;
+
         const result = await createCustomerUseCase.execute({
             businessId, name, phone, email, address,
             type: type || 'CUSTOMER',
             notes, metadata,
+            clientId,
         });
+
+        // ★ M6: idempotent retry — return 200 with existing customer, not 201.
+        if (result.isDuplicate) {
+            return res.status(200).json({
+                success: true,
+                customer: result.customer,
+                data: result.customer,
+                message: result.message,
+                isDuplicate: true,
+            });
+        }
 
         res.status(201).json(result);
     } catch (error) {

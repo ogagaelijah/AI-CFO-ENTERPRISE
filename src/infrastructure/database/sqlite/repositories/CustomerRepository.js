@@ -1,6 +1,12 @@
 // src/infrastructure/database/sqlite/repositories/CustomerRepository.js
-// v2.0.0-prod — Removed tax_id (dropped globally per migration 019).
-//               Added DONOR to display type map.
+// v2.1.2 — M6 gate: offline-replica support.
+//          FIX vs v2.1.1: ON CONFLICT (business_id, client_id) WHERE ... DO NOTHING
+//          was a Postgres syntax error. Now ON CONFLICT DO NOTHING (no target) —
+//          catches any unique conflict (the partial index on client_id), skips the
+//          insert, then findByClientId returns the existing row. True idempotency.
+//          Preserves v2.1.1: cursor-safe ORDER BY (updated_at, id) on since path,
+//          client_id, findByClientId, deleted_at filter, since filter, softDelete,
+//          count excludes deleted, tax_id removal (019), DONOR type.
 
 const BaseRepository = require('./BaseRepository');
 
@@ -15,6 +21,8 @@ class Customer {
         type = 'CUSTOMER',
         notes = '',
         metadata = {},
+        clientId = null,
+        deletedAt = null,
         createdAt = new Date(),
         updatedAt = new Date(),
     }) {
@@ -27,6 +35,8 @@ class Customer {
         this.type = type;
         this.notes = notes;
         this.metadata = metadata;
+        this.clientId = clientId;
+        this.deletedAt = deletedAt;
         this.createdAt = createdAt;
         this.updatedAt = updatedAt;
     }
@@ -62,6 +72,8 @@ class Customer {
             type: this.type,
             notes: this.notes,
             metadata: this.metadata,
+            clientId: this.clientId,
+            deletedAt: this.deletedAt,
             createdAt: this.createdAt,
             updatedAt: this.updatedAt,
         };
@@ -74,10 +86,13 @@ class CustomerRepository extends BaseRepository {
     }
 
     async create(customerData) {
+        const clientId = customerData.clientId ?? customerData.client_id ?? null;
         const result = await this._query(
             `INSERT INTO customers (
-                business_id, name, phone, email, address, type, notes, metadata
-            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING id`,
+                business_id, name, phone, email, address, type, notes, metadata, client_id
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+            ON CONFLICT DO NOTHING
+            RETURNING id`,
             [
                 customerData.businessId,
                 customerData.name,
@@ -87,13 +102,35 @@ class CustomerRepository extends BaseRepository {
                 customerData.type || 'CUSTOMER',
                 customerData.notes || '',
                 JSON.stringify(customerData.metadata || {}),
+                clientId,
             ]
         );
-        return this.findById(result.rows[0].id);
+        // If CONFLICT hit, RETURNING gives no row — fetch the existing one.
+        // This is what makes retry safe: second create returns first row.
+        if (!result.rows[0]) {
+            if (clientId) {
+                const existing = await this.findByClientId(customerData.businessId, clientId);
+                if (existing) return existing;
+            }
+            throw new Error('Failed to create customer');
+        }
+        return this.findById(result.rows[0].id, { includeDeleted: true });
     }
 
-    async findById(id) {
-        const result = await this._query('SELECT * FROM customers WHERE id = $1', [id]);
+    async findByClientId(businessId, clientId) {
+        if (!clientId) return null;
+        const result = await this._query(
+            'SELECT * FROM customers WHERE business_id = $1 AND client_id = $2 LIMIT 1',
+            [businessId, clientId]
+        );
+        if (!result.rows[0]) return null;
+        return this._hydrate(result.rows[0]);
+    }
+
+    async findById(id, options = {}) {
+        let query = 'SELECT * FROM customers WHERE id = $1';
+        if (!options.includeDeleted) query += ' AND deleted_at IS NULL';
+        const result = await this._query(query, [id]);
         if (!result.rows[0]) return null;
         return this._hydrate(result.rows[0]);
     }
@@ -112,6 +149,15 @@ class CustomerRepository extends BaseRepository {
         const params = [businessId];
         let i = 2;
 
+        if (!options.includeDeleted) {
+            query += ' AND deleted_at IS NULL';
+        }
+
+        if (options.since) {
+            query += ` AND updated_at > $${i++}`;
+            params.push(options.since);
+        }
+
         if (options.type) {
             query += ` AND type = $${i++}`;
             params.push(options.type);
@@ -123,7 +169,13 @@ class CustomerRepository extends BaseRepository {
             i++;
         }
 
-        query += ' ORDER BY name ASC';
+        // ★ Sync path (since) must be cursor-safe: updated_at, id.
+        //   UI path (no since) keeps name order.
+        if (options.since) {
+            query += ' ORDER BY updated_at ASC, id ASC';
+        } else {
+            query += ' ORDER BY name ASC';
+        }
 
         if (options.limit) {
             query += ` LIMIT $${i++}`;
@@ -141,7 +193,7 @@ class CustomerRepository extends BaseRepository {
 
     async findByName(businessId, name) {
         const result = await this._query(
-            'SELECT * FROM customers WHERE business_id = $1 AND name = $2',
+            'SELECT * FROM customers WHERE business_id = $1 AND name = $2 AND deleted_at IS NULL',
             [businessId, name]
         );
         if (!result.rows[0]) return null;
@@ -150,7 +202,7 @@ class CustomerRepository extends BaseRepository {
 
     async findByNameIgnoreCase(businessId, name) {
         const result = await this._query(
-            'SELECT * FROM customers WHERE business_id = $1 AND LOWER(name) = LOWER($2)',
+            'SELECT * FROM customers WHERE business_id = $1 AND LOWER(name) = LOWER($2) AND deleted_at IS NULL',
             [businessId, name]
         );
         if (!result.rows[0]) return null;
@@ -190,7 +242,7 @@ class CustomerRepository extends BaseRepository {
         values.push(id);
 
         const result = await this._query(
-            `UPDATE customers SET ${fields.join(', ')} WHERE id = $${i}`,
+            `UPDATE customers SET ${fields.join(', ')} WHERE id = $${i} AND deleted_at IS NULL`,
             values
         );
 
@@ -201,13 +253,23 @@ class CustomerRepository extends BaseRepository {
         return this.findById(id);
     }
 
+    // Soft delete — sets deleted_at, bumps updated_at. Preferred over hard delete.
+    // Routes must use this. Hard delete() below is admin purge only.
+    async softDelete(id) {
+        const result = await this._query(
+            'UPDATE customers SET deleted_at = NOW(), updated_at = NOW() WHERE id = $1 AND deleted_at IS NULL',
+            [id]
+        );
+        return result.rowCount > 0;
+    }
+
     async delete(id) {
         const result = await this._query('DELETE FROM customers WHERE id = $1', [id]);
         return result.rowCount > 0;
     }
 
     async countByBusinessId(businessId, filters = {}) {
-        let query = 'SELECT COUNT(*)::int as count FROM customers WHERE business_id = $1';
+        let query = 'SELECT COUNT(*)::int as count FROM customers WHERE business_id = $1 AND deleted_at IS NULL';
         const params = [businessId];
         let i = 2;
 
@@ -254,6 +316,8 @@ class CustomerRepository extends BaseRepository {
             type: row.type,
             notes: row.notes,
             metadata: row.metadata ? (typeof row.metadata === 'string' ? JSON.parse(row.metadata) : row.metadata) : {},
+            clientId: row.client_id ?? null,
+            deletedAt: row.deleted_at ? new Date(row.deleted_at) : null,
             createdAt: new Date(row.created_at),
             updatedAt: new Date(row.updated_at),
         });
