@@ -1,18 +1,19 @@
 // mobile/src/services/syncService.js
-// v2.1.7 — M7: pending_debtor_payments queue sync.
-//          - Push order: customers → inventory → sales → debtors (payments) → expenses.
-//            Debtor must come after sales: a debtor may be created by an offline sale,
-//            so sale → debtor → payment must sync in that sequence.
-//          - syncDebtorPaymentRecord: dynamic endpoint POST /debtors/:id/payment
-//            (NOT generic api.post) with { amount, notes, paymentMethod, clientId }.
-//            On success upserts data.debtor into the replica. 200 isDuplicate →
-//            mark synced (server deduped, no double balance change).
-//          - Debtor-payment errors: 409 → classify409 (duplicate → synced),
-//            400 → failed, 404 (debtor gone) → failed, 401 → stop sync.
-//          Preserves v2.1.6: offline DELETE after CREATE (unconditional server_id
-//          rewrite), SET + pending-sale exact via fresh GET + pending sale base qty,
+// v2.1.8 — M7.1 HOTFIX: stuck sale for deleted product.
+//          FIX 1: Inventory DELETEs now sync AFTER sales, not before.
+//                 CREATE -> SALE -> DELETE order is preserved, so a sale
+//                 for a product you later deleted still syncs.
+//          FIX 2: 404 / 400 for pending_sales now marks FAILED with a
+//                 clear message instead of staying PENDING forever.
+//                 A failed sale no longer blocks the banner / queue.
+//          FIX 3: If server says product is gone/archived, sale is marked
+//                 FAILED with "Product deleted" so UI can show it.
+//          Preserves v2.1.7: pending_debtor_payments queue, push order
+//          customers → inventory → sales → debtors → expenses,
+//          syncDebtorPaymentRecord dynamic endpoint, 409 handling,
+//          v2.1.6 offline DELETE after CREATE, SET + pending-sale qty,
 //          ADJUST/RESTOCK replica upsert, re-read before sync, op routing,
-//          temp-row delete, stripLocalFields, 401/409/400/404 handling, isSyncing lock.
+//          temp-row delete, stripLocalFields, 401/409/400/404 handling.
 
 import api from './api';
 import {
@@ -32,14 +33,15 @@ const SYNC_ENDPOINTS = {
   pending_expenses:  '/expenses',
 };
 
-// ★ M7: explicit push order — debtors (payments) AFTER sales, BEFORE expenses.
-// Object.keys() order is not a contract; this list is.
-const PUSH_ORDER = [
+// ★ M7.1: inventory DELETE must run AFTER sales.
+// Phase order: customers → inventory (non-delete) → sales → debtors → expenses → inventory (delete only)
+const PHASES = [
   'pending_customers',
-  'pending_inventory',
+  'pending_inventory_non_delete',
   'pending_sales',
   'pending_debtor_payments',
   'pending_expenses',
+  'pending_inventory_delete_only',
 ];
 
 let isSyncing = false;
@@ -61,6 +63,11 @@ const classify409 = (errorCode, message) => {
   if (errorCode === 'INSUFFICIENT_STOCK') return 'failed';
   if (/insufficient stock|out of stock/i.test(message || '')) return 'failed';
   return 'synced';
+};
+
+// ★ M7.1: helper to know if an inventory record is a DELETE
+const getInventoryOp = (record) => {
+  return (record.op || record.data?.op || 'CREATE').toUpperCase();
 };
 
 async function upsertInventoryReplica(item) {
@@ -157,10 +164,6 @@ export async function rewriteLocalId(localId, serverId) {
       }
     }
 
-    // ★ v2.1.6 FIX: unconditionally set server_id column for ALL queued pending_inventory
-    // rows with this local_id — covers DELETE/EDIT/ADJUST rows whose payload is {}
-    // (localId lives in the column, not the body — changed=false so the per-row block
-    // above skipped them → server_id stayed null → DELETE hit _localDrop → item came back).
     if (table === 'pending_inventory') {
       await db.runAsync(
         `UPDATE pending_inventory SET server_id = ? WHERE local_id = ? AND synced = 0`,
@@ -310,9 +313,6 @@ async function syncInventoryRecord(record) {
   throw new Error(`Unknown inventory op: ${op}`);
 }
 
-// ★ M7: debtor payment sync — dynamic endpoint, NOT generic api.post.
-// debtorId comes from the queue column (record.debtorId) or the payload.
-// clientId is the idempotency key — same value the offline queue created.
 async function syncDebtorPaymentRecord(record) {
   const data = record.data && typeof record.data === 'object' ? record.data : record;
   const debtorId = record.debtorId ?? data.debtorId ?? data.debtor_id ?? null;
@@ -329,9 +329,6 @@ async function syncDebtorPaymentRecord(record) {
     clientId,
   });
 
-  // Server returns { data: { debtor, payment, remainingBalance }, isDuplicate? }.
-  // Upsert the debtor so the replica balance is correct without waiting for a pull.
-  // isDuplicate (200) is still a success — caller marks synced.
   const debtor = response?.data?.data?.debtor;
   if (debtor?.id != null) {
     try {
@@ -353,14 +350,27 @@ export const syncPendingData = async () => {
   console.log('[Sync] Starting sync process...');
 
   try {
-    for (const tableName of PUSH_ORDER) {
+    for (const phase of PHASES) {
+      // Map phase -> real table
+      const tableName =
+        phase === 'pending_inventory_non_delete' || phase === 'pending_inventory_delete_only'
+          ? 'pending_inventory'
+          : phase;
       const endpoint = SYNC_ENDPOINTS[tableName];
 
       try {
-        const unsyncedRecords = await getUnsyncedRecords(tableName);
+        let unsyncedRecords = await getUnsyncedRecords(tableName);
         if (unsyncedRecords.length === 0) continue;
 
-        console.log(`[Sync] Found ${unsyncedRecords.length} unsynced records for ${tableName}. Syncing...`);
+        // ★ M7.1: filter inventory by phase
+        if (phase === 'pending_inventory_non_delete') {
+          unsyncedRecords = unsyncedRecords.filter((r) => getInventoryOp(r) !== 'DELETE');
+        } else if (phase === 'pending_inventory_delete_only') {
+          unsyncedRecords = unsyncedRecords.filter((r) => getInventoryOp(r) === 'DELETE');
+        }
+        if (unsyncedRecords.length === 0) continue;
+
+        console.log(`[Sync] Found ${unsyncedRecords.length} unsynced records for ${phase}. Syncing...`);
 
         for (const record of unsyncedRecords) {
           try {
@@ -402,6 +412,8 @@ export const syncPendingData = async () => {
             }
 
             if (status === 400) {
+              // ★ M7.1: 400 for ANY table = failed, not pending forever.
+              // This unblocks the banner and surfaces the reason.
               console.warn(`[Sync] Validation failed for ${tableName} ${record.id}: ${errorMessage}`);
               await markAsSyncFailed(tableName, record.id, errorMessage);
             } else if (status === 404 && tableName === 'pending_inventory') {
@@ -410,8 +422,25 @@ export const syncPendingData = async () => {
             } else if (status === 404 && tableName === 'pending_debtor_payments') {
               console.warn(`[Sync] ${tableName} ${record.id} 404 — debtor gone on server, marking failed.`);
               await markAsSyncFailed(tableName, record.id, errorMessage);
+            } else if (status === 404 && tableName === 'pending_sales') {
+              // ★ M7.1: THE STUCK-SALE FIX.
+              // Sale for a product that was deleted on server.
+              // Old code fell through to "Network error" and stayed pending forever.
+              // Now: mark FAILED with a clear reason so banner clears / UI can show it.
+              // Sale history is NOT lost locally — it stays in replica, just not re-sent.
+              const msg = /product|inventory|not found/i.test(errorMessage || '')
+                ? 'Product deleted before sale synced — sale kept locally, not sent to server'
+                : errorMessage || 'Sale target not found on server';
+              console.warn(`[Sync] ${tableName} ${record.id} 404 — ${msg}, marking failed.`);
+              await markAsSyncFailed(tableName, record.id, msg);
+            } else if (status === 404) {
+              // Generic 404 for customers / expenses: already gone = synced
+              console.warn(`[Sync] ${tableName} ${record.id} 404 — marking synced.`);
+              await markAsSynced(tableName, record.id);
             } else {
               console.error(`[Sync] Network error for ${tableName} ${record.id}:`, errorMessage);
+              // Network / 500 / timeout: leave as pending to retry next time.
+              // Only 400/404/409 above move it out of pending.
             }
           }
         }
