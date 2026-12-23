@@ -1,4 +1,8 @@
 // src/domain/entities/Payment.js
+// v1.1.0 — M7 gate: carry clientId through the entity (payment idempotency key).
+//          - constructor: clientId = null
+//          - toJSON: clientId
+//          Preserves: isCashIn/isCashOut, getFormattedAmount, all existing fields.
 
 class Payment {
   constructor({
@@ -14,6 +18,7 @@ class Payment {
     referenceNumber = null,
     notes = '',
     metadata = {},
+    clientId = null,
     createdAt = new Date(),
     updatedAt = new Date(),
   }) {
@@ -29,6 +34,7 @@ class Payment {
     this.referenceNumber = referenceNumber;
     this.notes = notes;
     this.metadata = metadata;
+    this.clientId = clientId;
     this.createdAt = createdAt;
     this.updatedAt = updatedAt;
   }
@@ -62,6 +68,7 @@ class Payment {
       referenceNumber: this.referenceNumber,
       notes: this.notes,
       metadata: this.metadata,
+      clientId: this.clientId,
       createdAt: this.createdAt,
       updatedAt: this.updatedAt,
     };

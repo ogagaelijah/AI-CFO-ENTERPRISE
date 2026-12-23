@@ -1,8 +1,17 @@
 // src/infrastructure/database/sqlite/repositories/DebtorRepository.js
-// v3.8.0-prod — Adds `search` support to findByFilters, countByFilters,
-//               countByBusinessId.
-// v3.7.1-prod — _hydrate() strips joined_customer_name.
-// v3.7.0-prod — Adds countByBusinessId(businessId, filters) wrapper.
+// v3.9.1 — M7 gate: offline-replica support.
+//          FIX vs v3.9.0:
+//           1. deleteByReference → soft delete (deleted_at + updated_at, live rows
+//              only). Was hard DELETE — a referenced debtor vanished with no
+//              tombstone, so mobile pull never learned it was deleted and the
+//              row came back on next pull. Hard delete() kept for admin use.
+//           2. findByBusinessIdSince → expanding window (LIMIT limit+offset,
+//              OFFSET 0, slice). Was LIMIT/OFFSET paging — a concurrent update
+//              during pull shifted page boundaries and could skip a row (same
+//              bug inventory fixed in replicaRepository v1.0.2).
+//          Preserves v3.9.0: create client_id + ON CONFLICT DO NOTHING,
+//          findByClientId, deleted_at filters, softDelete, findByBusinessIdSince
+//          signature, recordPayment, getSummary, update, delete.
 
 const BaseRepository = require('./BaseRepository');
 
@@ -46,6 +55,8 @@ class DebtorRepository extends BaseRepository {
             total_owed: Number(row.total_owed) || 0,
             amount_paid: Number(row.amount_paid) || 0,
             balance_remaining: Number(row.balance_remaining) || 0,
+            client_id: row.client_id ?? null,
+            deleted_at: row.deleted_at ? row.deleted_at : null,
         };
     }
 
@@ -57,12 +68,15 @@ class DebtorRepository extends BaseRepository {
           AND c.business_id = d.business_id`;
 
     async create(debtorData) {
+        const clientId = debtorData.clientId ?? debtorData.client_id ?? null;
+
         const result = await this._query(
             `INSERT INTO debtors (
                 user_id, business_id, customer_name, total_owed, amount_paid, balance_remaining,
                 status, due_date, customer_id, customer_type,
-                reference_type, reference_id, notes
-            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+                reference_type, reference_id, notes, client_id
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+            ON CONFLICT DO NOTHING
             RETURNING id`,
             [
                 debtorData.userId ?? debtorData.user_id ?? null,
@@ -81,16 +95,38 @@ class DebtorRepository extends BaseRepository {
                 debtorData.reference_type ?? debtorData.referenceType ?? null,
                 debtorData.reference_id ?? debtorData.referenceId ?? null,
                 debtorData.notes || null,
+                clientId,
             ]
         );
-        return this.findById(result.rows[0].id);
+
+        if (!result.rows[0]) {
+            if (clientId) {
+                const existing = await this.findByClientId(
+                    debtorData.businessId ?? debtorData.business_id ?? null,
+                    clientId
+                );
+                if (existing) return existing;
+            }
+            throw new Error('Failed to create debtor');
+        }
+
+        return this.findById(result.rows[0].id, { includeDeleted: true });
     }
 
-    async findById(id) {
+    async findByClientId(businessId, clientId) {
+        if (!clientId) return null;
         const result = await this._query(
-            `${DebtorRepository.SELECT_WITH_CUSTOMER} WHERE d.id = $1`,
-            [id]
+            `${DebtorRepository.SELECT_WITH_CUSTOMER}
+             WHERE d.business_id = $1 AND d.client_id = $2 LIMIT 1`,
+            [businessId, clientId]
         );
+        return this._hydrate(result.rows[0] || null);
+    }
+
+    async findById(id, options = {}) {
+        let sql = `${DebtorRepository.SELECT_WITH_CUSTOMER} WHERE d.id = $1`;
+        if (!options.includeDeleted) sql += ' AND d.deleted_at IS NULL';
+        const result = await this._query(sql, [id]);
         return this._hydrate(result.rows[0] || null);
     }
 
@@ -100,18 +136,24 @@ class DebtorRepository extends BaseRepository {
              WHERE d.business_id = $1
                AND d.reference_type = $2
                AND d.reference_id = $3
+               AND d.deleted_at IS NULL
              LIMIT 1`,
             [businessId, referenceType, referenceId]
         );
         return this._hydrate(result.rows[0] || null);
     }
 
+    // ★ v3.9.1 FIX 1: soft delete, not hard DELETE. Tombstone (deleted_at)
+    // lets mobile pull learn the delete. Was: DELETE FROM — no tombstone,
+    // row came back on next pull.
     async deleteByReference(businessId, referenceType, referenceId) {
         const result = await this._query(
-            `DELETE FROM debtors
+            `UPDATE debtors
+             SET deleted_at = NOW(), updated_at = NOW()
              WHERE business_id = $1
                AND reference_type = $2
-               AND reference_id = $3`,
+               AND reference_id = $3
+               AND deleted_at IS NULL`,
             [businessId, referenceType, referenceId]
         );
         return result.rowCount > 0;
@@ -120,17 +162,34 @@ class DebtorRepository extends BaseRepository {
     async findByBusinessId(businessId) {
         const result = await this._query(
             `${DebtorRepository.SELECT_WITH_CUSTOMER}
-             WHERE d.business_id = $1
+             WHERE d.business_id = $1 AND d.deleted_at IS NULL
              ORDER BY d.balance_remaining DESC`,
             [businessId]
         );
         return result.rows.map(row => this._hydrate(row));
     }
 
+    // ★ v3.9.1 FIX 2: expanding window, not OFFSET paging. Always reads from
+    // OFFSET 0 with LIMIT (limit + offset), then slices. A concurrent update
+    // during pull cannot shift a page boundary and skip a row. Signature
+    // unchanged — existing callers passing offset keep working.
+    async findByBusinessIdSince(businessId, since, { limit = 500, offset = 0 } = {}) {
+        const fetchLimit = limit + (offset || 0);
+        const result = await this._query(
+            `${DebtorRepository.SELECT_WITH_CUSTOMER}
+             WHERE d.business_id = $1 AND d.updated_at > $2
+             ORDER BY d.updated_at ASC, d.id ASC
+             LIMIT $3 OFFSET 0`,
+            [businessId, since, fetchLimit]
+        );
+        const rows = result.rows.map(row => this._hydrate(row));
+        return rows.slice(offset || 0);
+    }
+
     async findByUserId(userId) {
         const result = await this._query(
             `${DebtorRepository.SELECT_WITH_CUSTOMER}
-             WHERE d.user_id = $1
+             WHERE d.user_id = $1 AND d.deleted_at IS NULL
              ORDER BY d.balance_remaining DESC`,
             [userId]
         );
@@ -141,6 +200,7 @@ class DebtorRepository extends BaseRepository {
         const result = await this._query(
             `${DebtorRepository.SELECT_WITH_CUSTOMER}
              WHERE d.business_id = $1
+               AND d.deleted_at IS NULL
                AND d.balance_remaining > 0
                AND d.status != 'PAID'
              ORDER BY d.balance_remaining DESC`,
@@ -154,6 +214,7 @@ class DebtorRepository extends BaseRepository {
             `SELECT COALESCE(SUM(balance_remaining), 0) AS total_outstanding
              FROM debtors
              WHERE business_id = $1
+               AND deleted_at IS NULL
                AND balance_remaining > 0
                AND status != 'PAID'`,
             [businessId]
@@ -166,6 +227,7 @@ class DebtorRepository extends BaseRepository {
         const result = await this._query(
             `${DebtorRepository.SELECT_WITH_CUSTOMER}
              WHERE d.business_id = $1
+               AND d.deleted_at IS NULL
                AND d.balance_remaining > 0
                AND d.status != 'PAID'
                AND d.due_date IS NOT NULL
@@ -180,7 +242,8 @@ class DebtorRepository extends BaseRepository {
         const today = new Date().toISOString().split('T')[0];
         const result = await this._query(
             `${DebtorRepository.SELECT_WITH_CUSTOMER}
-             WHERE d.balance_remaining > 0
+             WHERE d.deleted_at IS NULL
+               AND d.balance_remaining > 0
                AND d.status != 'PAID'
                AND d.due_date IS NOT NULL
                AND d.due_date < $1::date
@@ -194,6 +257,7 @@ class DebtorRepository extends BaseRepository {
         const result = await this._query(
             `${DebtorRepository.SELECT_WITH_CUSTOMER}
              WHERE d.business_id = $1
+               AND d.deleted_at IS NULL
                AND d.customer_name LIKE $2
              ORDER BY d.balance_remaining DESC`,
             [businessId, `%${customerName}%`]
@@ -225,7 +289,7 @@ class DebtorRepository extends BaseRepository {
                  status = $3,
                  last_payment_date = $4,
                  updated_at = NOW()
-             WHERE id = $5`,
+             WHERE id = $5 AND deleted_at IS NULL`,
             [newPaid, newBalance, status, new Date().toISOString(), debtorId]
         );
 
@@ -251,7 +315,7 @@ class DebtorRepository extends BaseRepository {
                     END
                 )::int AS overdue_count
              FROM debtors
-             WHERE business_id = $1`,
+             WHERE business_id = $1 AND deleted_at IS NULL`,
             [businessId]
         );
 
@@ -276,7 +340,7 @@ class DebtorRepository extends BaseRepository {
         limit = 50,
         offset = 0,
     }) {
-        let sql = `${DebtorRepository.SELECT_WITH_CUSTOMER} WHERE 1=1`;
+        let sql = `${DebtorRepository.SELECT_WITH_CUSTOMER} WHERE d.deleted_at IS NULL`;
         const params = [];
         let i = 1;
 
@@ -310,7 +374,7 @@ class DebtorRepository extends BaseRepository {
     }
 
     async countByFilters({ businessId = null, userId = null, status, customerType, search }) {
-        let sql = 'SELECT COUNT(*)::int AS total FROM debtors WHERE 1=1';
+        let sql = 'SELECT COUNT(*)::int AS total FROM debtors WHERE deleted_at IS NULL';
         const params = [];
         let i = 1;
 
@@ -378,12 +442,20 @@ class DebtorRepository extends BaseRepository {
         values.push(id);
 
         const result = await this._query(
-            `UPDATE debtors SET ${fields.join(', ')} WHERE id = $${i}`,
+            `UPDATE debtors SET ${fields.join(', ')} WHERE id = $${i} AND deleted_at IS NULL`,
             values
         );
 
         if (result.rowCount === 0) throw new Error('Debtor not found or no changes made');
         return this.findById(id);
+    }
+
+    async softDelete(id) {
+        const result = await this._query(
+            'UPDATE debtors SET deleted_at = NOW(), updated_at = NOW() WHERE id = $1 AND deleted_at IS NULL',
+            [id]
+        );
+        return result.rowCount > 0;
     }
 
     async delete(id) {
