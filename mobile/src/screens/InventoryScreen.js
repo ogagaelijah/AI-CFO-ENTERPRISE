@@ -1,71 +1,80 @@
 // mobile/src/screens/InventoryScreen.js
-// v2.6.0-prod — Adds Cashier Read-Only permissions (hides FAB, disables edit).
-// v2.5.0-prod — Summary cards + low-stock banner now come from ONE source:
-// GET /inventory/summary (live SQL aggregate over the whole business, uncached).
-// Dashboard call removed. Pagination read from the real response shape
-// (res.data.pagination), working Next/Prev with page clamping, server-side search,
-// per-view cache so revisiting a page/size is instant, stale-response protection.
+// v4.0.1 — M6: offline-first replica read + outbox delete.
+//          FIX vs v4.0.0: loadList no longer fetches /inventory?page=... directly.
+//          That endpoint is cached 30s server-side, so it overwrote the fresh
+//          replica list with stale data (deleted item flickered back).
+//          Now: pullInventory() (if online) -> read replica only. Replica is
+//          the single source of truth for the list. Summary still does
+//          replica -> API refresh (summary endpoint is not paginated).
+//          Preserves v4.0.0: replica summary, delete queue + outright row
+//          delete, header actions, row actions, card layout, cashier guard.
 
 import React, { useState, useEffect, useMemo, useRef } from 'react';
-import { View, Text, StyleSheet, ActivityIndicator, RefreshControl, FlatList, TextInput, TouchableOpacity } from 'react-native';
+import { View, Text, StyleSheet, ActivityIndicator, RefreshControl, FlatList, TextInput, TouchableOpacity, Alert } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import api from '../services/api';
 import { useTheme } from '../context/ThemeContext';
 import { useAuth } from '../context/AuthContext';
+import { useOffline } from '../context/OfflineContext';
+import { getDb } from '../db/sqlite';
+import { getInventoryFromReplica, pullInventory } from '../db/replicaRepository';
 
 const PAGE_SIZES = [10, 25, 50, 75, 100];
 const SEARCH_DEBOUNCE_MS = 400;
-const CACHE_MAX_ENTRIES = 40;
-
-// ───────────── Helpers ─────────────
-const pickNum = (obj, keys) => {
-  for (const k of keys) {
-    if (obj && obj[k] !== undefined && obj[k] !== null && obj[k] !== '' && !isNaN(Number(obj[k]))) return Number(obj[k]);
-  }
-  return undefined;
-};
 
 const fmt = (n) => (n === undefined || n === null ? '…' : Number(n).toLocaleString());
 
-// Backend shape: { success, data: [items], summary, pagination: { page, limit, total, totalPages, hasNext, hasPrev } }
-const extractList = (resData) => {
-  const raw = resData?.data;
-  if (Array.isArray(raw)) return raw;
-  if (Array.isArray(raw?.items)) return raw.items;
-  if (Array.isArray(resData)) return resData;
-  return [];
-};
+function itemOrigin(item) {
+  const idNum = Number(item?.id);
+  if (Number.isFinite(idNum) && idNum > 0) {
+    return { serverId: idNum, localId: null, isTemp: false };
+  }
+  const cid = item?.client_id || item?.clientId || null;
+  return { serverId: null, localId: cid ? `local_${cid}` : null, isTemp: true };
+}
 
-const readPagination = (resData, requestedLimit, listLength) => {
-  const p = resData?.pagination || resData?.data?.pagination || null;
-  const total = pickNum(p, ['total', 'totalItems', 'total_items', 'count']);
-  const effectiveLimit = pickNum(p, ['limit', 'perPage', 'per_page', 'pageSize']) || requestedLimit || 10;
-  let totalPages = pickNum(p, ['totalPages', 'total_pages', 'pages', 'pageCount']);
-  if (totalPages === undefined && total !== undefined) totalPages = Math.ceil(total / effectiveLimit);
+async function computeReplicaSummary() {
+  const db = await getDb();
+  const totals = await db.getFirstAsync(
+    `SELECT
+       COUNT(*) AS total_items,
+       COALESCE(SUM(quantity), 0) AS total_quantity,
+       COALESCE(SUM(quantity * cost_price), 0) AS total_cost_value,
+       COALESCE(SUM(quantity * selling_price), 0) AS total_selling_value,
+       COALESCE(SUM(quantity * (selling_price - cost_price)), 0) AS total_profit
+     FROM inventory
+     WHERE deleted_at IS NULL`
+  );
+  const lowRows = await db.getAllAsync(
+    `SELECT id, item_name, quantity, COALESCE(reorder_level, 5) AS reorder_level, base_unit
+     FROM inventory
+     WHERE deleted_at IS NULL AND quantity <= COALESCE(reorder_level, 5)
+     ORDER BY quantity ASC
+     LIMIT 20`
+  );
+  const lowCount = await db.getFirstAsync(
+    `SELECT COUNT(*) AS c FROM inventory
+     WHERE deleted_at IS NULL AND quantity <= COALESCE(reorder_level, 5)`
+  );
   return {
-    total: total !== undefined ? total : listLength,
-    totalPages: Math.max(1, totalPages || 1),
+    items: Number(totals?.total_items) || 0,
+    qty: Number(totals?.total_quantity) || 0,
+    costValue: Number(totals?.total_cost_value) || 0,
+    value: Number(totals?.total_selling_value) || 0,
+    profit: Number(totals?.total_profit) || 0,
+    lowStock: Number(lowCount?.c) || 0,
+    lowStockItems: lowRows.map(r => ({
+      id: r.id, item_name: r.item_name, quantity: Number(r.quantity) || 0,
+      reorder_level: Number(r.reorder_level) || 5, base_unit: r.base_unit || 'Piece',
+    })),
   };
-};
-
-// Normalises the /inventory/summary payload
-const normalizeSummary = (s) => {
-  if (!s) return null;
-  return {
-    items: pickNum(s, ['total_items', 'totalItems', 'count']),
-    qty: pickNum(s, ['total_quantity', 'totalQuantity', 'total_qty']),
-    value: pickNum(s, ['total_selling_value', 'totalSellingValue', 'total_value', 'totalValue']),
-    profit: pickNum(s, ['total_profit', 'potential_profit', 'totalProfit']),
-  };
-};
-
-const isComplete = (n) => !!n && [n.items, n.qty, n.value, n.profit].every(v => v !== undefined);
+}
 
 export const InventoryScreen = ({ navigation }) => {
   const { theme } = useTheme();
   const { isReadOnly, user } = useAuth();
-  
-  // ★ NEW: Cashier restriction
+  const { isOnline, addInventoryToQueue } = useOffline();
+
   const canEdit = user?.role !== 'CASHIER' && !isReadOnly;
 
   const [inventory, setInventory] = useState([]);
@@ -81,112 +90,86 @@ export const InventoryScreen = ({ navigation }) => {
   const [searchQuery, setSearchQuery] = useState('');
   const [debouncedSearch, setDebouncedSearch] = useState('');
 
-  // Refs so the focus listener always sees the latest values
-  const pageRef = useRef(1);
-  const limitRef = useRef(10);
-  const searchRef = useRef('');
   const reqIdRef = useRef(0);
-  const cacheRef = useRef(new Map());
-  pageRef.current = page;
-  limitRef.current = limit;
-  searchRef.current = debouncedSearch;
 
-  // ───────────── Global summary (never depends on page / limit / search) ─────────────
-  const fetchSummary = async () => {
-    let invSummary = null;
+  const loadSummary = async () => {
     try {
-      const r = await api.get(`/inventory/summary?_t=${Date.now()}`);
-      invSummary = r.data?.data || null;
+      const s = await computeReplicaSummary();
+      setSummaryData(s);
     } catch (e) {
-      console.log('Could not load /inventory/summary', e.message);
+      console.log('[Inventory] replica summary failed:', e.message);
+    }
+    if (isOnline) {
+      try {
+        const r = await api.get(`/inventory/summary?_t=${Date.now()}`);
+        const invSummary = r.data?.data;
+        if (invSummary) {
+          const n = (v) => Number(v) || 0;
+          setSummaryData({
+            items: n(invSummary.total_items),
+            qty: n(invSummary.total_quantity),
+            costValue: n(invSummary.total_cost_value),
+            value: n(invSummary.total_selling_value),
+            profit: n(invSummary.total_profit),
+            lowStock: n(invSummary.low_stock_count),
+            lowStockItems: Array.isArray(invSummary.lowStockItems) ? invSummary.lowStockItems : [],
+          });
+        }
+      } catch (e) {
+        console.log('[Inventory] summary API refresh failed:', e.message);
+      }
+    }
+  };
+
+  // ★ v4.0.1 FIX: pull (if online) -> read replica only. No direct API list.
+  const loadList = async (pageNum, currentLimit, query) => {
+    const reqId = ++reqIdRef.current;
+    // 1. replica first (instant, offline works)
+    try {
+      const all = await getInventoryFromReplica({ search: query });
+      if (reqId !== reqIdRef.current) return;
+      const total = all.length;
+      const tpages = Math.max(1, Math.ceil(total / currentLimit));
+      const start = (pageNum - 1) * currentLimit;
+      setInventory(all.slice(start, start + currentLimit));
+      setTotalItems(total);
+      setTotalPages(tpages);
+      setInitialLoading(false);
+    } catch (e) {
+      console.log('[Inventory] replica list failed:', e.message);
     }
 
-    const fromInventory = normalizeSummary(invSummary);
-    if (isComplete(fromInventory)) {
-      setSummaryData({
-        ...fromInventory,
-        lowStock: pickNum(invSummary, ['low_stock_count', 'lowStockCount']) || 0,
-        lowStockItems: Array.isArray(invSummary.lowStockItems) ? invSummary.lowStockItems : [],
-      });
+    if (!isOnline) {
+      setLoading(false);
+      setRefreshing(false);
+      setInitialLoading(false);
       return;
     }
 
-    console.log('Inventory summary incomplete, keys received:', invSummary ? Object.keys(invSummary) : null);
-
-    // Backup: sum across ALL pages (never just the current page, never filtered by search)
-    try {
-      let p = 1, tp = 1, items = 0, qty = 0, value = 0, profit = 0;
-      const low = [];
-      do {
-        const r = await api.get(`/inventory?page=${p}&limit=100`);
-        const arr = extractList(r.data);
-        arr.forEach(i => {
-          const q = Number(i.quantity) || 0;
-          const sp = Number(i.selling_price) || 0;
-          const cp = Number(i.cost_price) || 0;
-          const rl = i.reorder_level !== undefined && i.reorder_level !== null ? Number(i.reorder_level) : 5;
-          items += 1;
-          qty += q;
-          value += q * sp;
-          profit += q * (sp - cp);
-          if (q <= rl) low.push({ id: i.id, item_name: i.item_name, quantity: q });
-        });
-        tp = readPagination(r.data, 100, arr.length).totalPages;
-        p++;
-      } while (p <= tp && p <= 50);
-
-      low.sort((a, b) => a.quantity - b.quantity);
-      setSummaryData({ items, qty, value, profit, lowStock: low.length, lowStockItems: low.slice(0, 20) });
-    } catch (e) {
-      console.log('Fallback summary failed', e.message);
-    }
-  };
-
-  // ───────────── Paginated + searched list ─────────────
-  const applyList = (entry) => {
-    setInventory(entry.list);
-    setTotalPages(entry.totalPages);
-    setTotalItems(entry.total);
-  };
-
-  const fetchInventory = async (pageNum = 1, currentLimit = 10, query = '') => {
-    const reqId = ++reqIdRef.current;
+    // 2. online: pull delta, then re-read replica (single source of truth).
     setLoading(true);
     try {
-      let url = `/inventory?page=${pageNum}&limit=${currentLimit}`;
-      if (query) url += `&search=${encodeURIComponent(query)}`;
-
-      const res = await api.get(url);
-      if (reqId !== reqIdRef.current) return; // a newer request replaced this one
-
-      const list = extractList(res.data);
-      const pg = readPagination(res.data, currentLimit, list.length);
-      const entry = { list, total: pg.total, totalPages: pg.totalPages };
-
-      // Remember this view so coming back to it is instant
-      const cache = cacheRef.current;
-      if (cache.size >= CACHE_MAX_ENTRIES) cache.clear();
-      cache.set(`${pageNum}|${currentLimit}|${query}`, entry);
-
-      applyList(entry);
-
-      // If we are beyond the last page (e.g. items were deleted), jump back to the last real page
-      if (pageNum > pg.totalPages) {
-        setPage(pg.totalPages);
-      }
-    } catch (error) {
+      try { await pullInventory(); } catch (e) { console.log('[Inventory] pull failed, using replica:', e.message); }
       if (reqId !== reqIdRef.current) return;
-      console.error(error);
+      const all = await getInventoryFromReplica({ search: query });
+      if (reqId !== reqIdRef.current) return;
+      const total = all.length;
+      const tpages = Math.max(1, Math.ceil(total / currentLimit));
+      const start = (pageNum - 1) * currentLimit;
+      setInventory(all.slice(start, start + currentLimit));
+      setTotalItems(total);
+      setTotalPages(tpages);
+    } catch (e) {
+      console.log('[Inventory] pull+replica list failed:', e.message);
     } finally {
       if (reqId === reqIdRef.current) {
         setLoading(false);
-        setInitialLoading(false);
         setRefreshing(false);
+        setInitialLoading(false);
       }
     }
   };
 
-  // Debounce the search box, and jump back to page 1 when the term changes
   useEffect(() => {
     const t = setTimeout(() => {
       const q = searchQuery.trim();
@@ -198,30 +181,23 @@ export const InventoryScreen = ({ navigation }) => {
     return () => clearTimeout(t);
   }, [searchQuery, debouncedSearch]);
 
-  // Page / limit / search changes only refetch the list (summary is untouched).
-  // If we've seen this exact view before, show it immediately and refresh quietly behind it.
   useEffect(() => {
-    const cached = cacheRef.current.get(`${page}|${limit}|${debouncedSearch}`);
-    if (cached) applyList(cached);
-    fetchInventory(page, limit, debouncedSearch);
-  }, [page, limit, debouncedSearch]);
+    loadList(page, limit, debouncedSearch);
+  }, [page, limit, debouncedSearch, isOnline]);
 
-  // Summary loads on mount and whenever the screen regains focus (e.g. after add/edit)
   useEffect(() => {
-    fetchSummary();
+    loadSummary();
     const unsubscribe = navigation.addListener('focus', () => {
-      cacheRef.current.clear(); // data may have changed while we were away
-      fetchInventory(pageRef.current, limitRef.current, searchRef.current);
-      fetchSummary();
+      loadList(page, limit, debouncedSearch);
+      loadSummary();
     });
     return unsubscribe;
   }, [navigation]);
 
   const onRefresh = () => {
     setRefreshing(true);
-    cacheRef.current.clear();
-    fetchInventory(page, limit, debouncedSearch);
-    fetchSummary();
+    loadList(page, limit, debouncedSearch);
+    loadSummary();
   };
 
   const handleLimitChange = (newLimit) => {
@@ -230,16 +206,53 @@ export const InventoryScreen = ({ navigation }) => {
     setPage(1);
   };
 
-  const handleNextPage = () => {
-    setPage(prev => (prev < totalPages ? prev + 1 : prev));
+  const handleNextPage = () => setPage(prev => (prev < totalPages ? prev + 1 : prev));
+  const handlePrevPage = () => setPage(prev => (prev > 1 ? prev - 1 : prev));
+
+  const handleDelete = (item) => {
+    Alert.alert(
+      'Delete Item',
+      `Are you sure you want to permanently delete "${item.item_name}"? This action cannot be undone.`,
+      [
+        { text: 'Cancel', style: 'cancel' },
+        {
+          text: 'Delete',
+          style: 'destructive',
+          onPress: async () => {
+            const { serverId, localId, isTemp } = itemOrigin(item);
+            const db = await getDb();
+            try {
+              if (!isOnline || isTemp) {
+                await addInventoryToQueue({}, { op: 'DELETE', serverId, localId });
+                await db.runAsync('DELETE FROM inventory WHERE id = ?', [item.id]);
+                loadList(page, limit, debouncedSearch);
+                loadSummary();
+                return;
+              }
+              try {
+                await api.delete(`/inventory/${item.id}`);
+                await db.runAsync('DELETE FROM inventory WHERE id = ?', [item.id]);
+                loadList(page, limit, debouncedSearch);
+                loadSummary();
+              } catch (networkError) {
+                if (!networkError.response) {
+                  await addInventoryToQueue({}, { op: 'DELETE', serverId, localId });
+                  await db.runAsync('DELETE FROM inventory WHERE id = ?', [item.id]);
+                  loadList(page, limit, debouncedSearch);
+                  loadSummary();
+                  return;
+                }
+                throw networkError;
+              }
+            } catch (error) {
+              Alert.alert('Error', error.response?.data?.message || 'Failed to delete item');
+            }
+          },
+        },
+      ]
+    );
   };
 
-  const handlePrevPage = () => {
-    setPage(prev => (prev > 1 ? prev - 1 : prev));
-  };
-
-  // Safety net: filters the visible page by name instantly while the server search is on its way
-  // (and keeps working if the backend ever ignores `search`).
   const filteredInventory = useMemo(() => {
     if (!searchQuery.trim()) return inventory;
     const lowerQuery = searchQuery.trim().toLowerCase();
@@ -252,11 +265,9 @@ export const InventoryScreen = ({ navigation }) => {
         <Ionicons name="chevron-back" size={20} color={theme.primary} />
         <Text style={{ color: theme.primary, fontWeight: 'bold' }}>Prev</Text>
       </TouchableOpacity>
-
       <Text style={{ fontSize: 13, color: theme.textMuted, fontWeight: '600' }}>
         Page {page} of {totalPages} ({totalItems} {debouncedSearch ? 'found' : 'total'})
       </Text>
-
       <TouchableOpacity onPress={handleNextPage} disabled={page >= totalPages} style={{ flexDirection: 'row', alignItems: 'center', padding: 8, opacity: page >= totalPages ? 0.3 : 1 }}>
         <Text style={{ color: theme.primary, fontWeight: 'bold' }}>Next</Text>
         <Ionicons name="chevron-forward" size={20} color={theme.primary} />
@@ -264,24 +275,50 @@ export const InventoryScreen = ({ navigation }) => {
     </View>
   );
 
-  // Full-screen spinner only on the very first load, so the search box never unmounts while typing
   if (initialLoading) {
     return <View style={[styles.center, { backgroundColor: theme.background }]}><ActivityIndicator size="large" color={theme.primary} /></View>;
   }
 
-  // Summary cards always come from the global summary, never from the current page
   const displayTotalItems = summaryData ? summaryData.items : '…';
   const displayTotalQty = summaryData ? summaryData.qty : '…';
-  const displayTotalValue = summaryData ? summaryData.value : undefined;
+  const displayInventoryValue = summaryData ? summaryData.costValue : undefined;
   const displayProfit = summaryData ? summaryData.profit : undefined;
   const displayLowStockCount = summaryData?.lowStock !== undefined ? summaryData.lowStock : 0;
   const displayLowStockItems = summaryData?.lowStockItems || [];
 
   return (
     <View style={{ flex: 1, backgroundColor: theme.background }}>
-      <View style={{ padding: 16, paddingBottom: 8 }}>
-        <Text style={{ fontSize: 24, fontWeight: 'bold', color: theme.text }}>Inventory</Text>
-        <Text style={{ fontSize: 13, color: theme.textMuted, marginTop: 2 }}>Stock on hand and valuation</Text>
+      {!isOnline && (
+        <View style={{ backgroundColor: theme.warning + '20', borderColor: theme.warning, borderWidth: 1, marginHorizontal: 16, marginTop: 8, padding: 8, borderRadius: 8 }}>
+          <Text style={{ color: theme.warning, fontSize: 12, fontWeight: '600', textAlign: 'center' }}>
+            Offline — showing local data. Changes will sync when online.
+          </Text>
+        </View>
+      )}
+
+      <View style={{ padding: 16, paddingBottom: 8, flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }}>
+        <View>
+          <Text style={{ fontSize: 24, fontWeight: 'bold', color: theme.text }}>Inventory</Text>
+          <Text style={{ fontSize: 13, color: theme.textMuted, marginTop: 2 }}>Stock on hand and valuation</Text>
+        </View>
+        {canEdit && (
+          <View style={{ flexDirection: 'row', gap: 8 }}>
+            <TouchableOpacity
+              style={{ backgroundColor: theme.success, paddingHorizontal: 12, paddingVertical: 8, borderRadius: 8, flexDirection: 'row', alignItems: 'center', gap: 4 }}
+              onPress={() => navigation.navigate('Restock', {})}
+            >
+              <Ionicons name="add-circle-outline" size={16} color="#fff" />
+              <Text style={{ color: '#fff', fontSize: 12, fontWeight: 'bold' }}>Restock</Text>
+            </TouchableOpacity>
+            <TouchableOpacity
+              style={{ backgroundColor: theme.primary, paddingHorizontal: 12, paddingVertical: 8, borderRadius: 8, flexDirection: 'row', alignItems: 'center', gap: 4 }}
+              onPress={() => navigation.navigate('AddStock')}
+            >
+              <Ionicons name="add" size={16} color="#fff" />
+              <Text style={{ color: '#fff', fontSize: 12, fontWeight: 'bold' }}>Add New</Text>
+            </TouchableOpacity>
+          </View>
+        )}
       </View>
 
       <View style={{ paddingHorizontal: 16, paddingBottom: 8 }}>
@@ -355,11 +392,11 @@ export const InventoryScreen = ({ navigation }) => {
 
               <View style={[styles.statCard, { backgroundColor: theme.isDark ? '#064e3b' : '#ecfdf5', borderColor: '#10b98140' }]}>
                 <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'flex-start' }}>
-                  <Text style={{ fontSize: 12, color: theme.isDark ? '#34d399' : '#059669', fontWeight: '600' }}>Total Value</Text>
+                  <Text style={{ fontSize: 12, color: theme.isDark ? '#34d399' : '#059669', fontWeight: '600' }}>Inventory Value</Text>
                   <Ionicons name="cash-outline" size={18} color="#10b981" />
                 </View>
                 <Text style={{ fontSize: 18, fontWeight: 'bold', color: '#10b981', marginTop: 8 }} numberOfLines={1} adjustsFontSizeToFit>
-                  ₦{fmt(displayTotalValue)}
+                  ₦{fmt(displayInventoryValue)}
                 </Text>
               </View>
 
@@ -402,64 +439,91 @@ export const InventoryScreen = ({ navigation }) => {
           </Text>
         }
         renderItem={({ item }) => {
-          const itemValue = Number(item.quantity) * Number(item.selling_price);
+          const qty = Number(item.quantity) || 0;
+          const cost = Number(item.cost_price) || 0;
+          const sell = Number(item.selling_price) || 0;
+          const profit = sell - cost;
+          const marginPct = cost > 0 ? (profit / cost) * 100 : 0;
+          const reorder = Number(item.reorder_level ?? 5);
+          const status =
+            qty <= 0 ? { label: 'Out of Stock', color: theme.danger, icon: '🚫' } :
+            qty <= reorder ? { label: 'Low Stock', color: theme.warning, icon: '⚠️' } :
+            { label: 'In Stock', color: theme.success, icon: '✅' };
           const packs = item.packs || [];
 
           return (
-            <TouchableOpacity
-              style={[styles.invCard, { backgroundColor: theme.cardBg, borderColor: theme.border }]}
-              // ★ FIXED: Only allow navigation to edit screen if canEdit is true
-              onPress={() => {
-                if (canEdit) {
-                  navigation.navigate('AddEditInventory', { item });
-                }
-              }}
-              activeOpacity={canEdit ? 0.7 : 1}
-            >
-              <View style={{ flex: 1 }}>
-                <Text style={{ fontSize: 16, fontWeight: '600', color: theme.text }}>{item.item_name}</Text>
-                <Text style={{ fontSize: 12, color: theme.textMuted, marginTop: 2 }}>
-                  {item.quantity} {item.base_unit || 'Pieces'} @ ₦{Number(item.selling_price).toLocaleString()}
-                </Text>
-
-                {packs.length > 0 && (
-                  <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 4, marginTop: 6 }}>
-                    {packs.slice(0, 3).map((p, idx) => (
-                      <View key={p.id || idx} style={{ backgroundColor: '#2563EB15', paddingHorizontal: 6, paddingVertical: 2, borderRadius: 4 }}>
-                        <Text style={{ fontSize: 10, color: '#2563EB', fontWeight: '600' }}>
-                          {p.pack_name} x{p.multiplier} — ₦{Number(p.selling_price).toLocaleString()}
-                        </Text>
-                      </View>
-                    ))}
-                    {packs.length > 3 && (
-                      <View style={{ paddingHorizontal: 6, paddingVertical: 2 }}>
-                        <Text style={{ fontSize: 10, color: theme.textMuted }}>+{packs.length - 3} more</Text>
-                      </View>
-                    )}
+            <View style={[styles.invCard, { backgroundColor: theme.cardBg, borderColor: theme.border }]}>
+              <View style={{ flexDirection: 'row', alignItems: 'flex-start' }}>
+                <View style={{ flex: 1 }}>
+                  <Text style={{ fontSize: 16, fontWeight: '600', color: theme.text }}>{item.item_name}</Text>
+                  <Text style={{ fontSize: 12, color: theme.textMuted, marginTop: 2 }}>
+                    {qty} {item.base_unit || 'Piece'}
+                  </Text>
+                  <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 10, marginTop: 8 }}>
+                    <Text style={{ fontSize: 12, color: theme.textMuted }}>
+                      Cost: <Text style={{ color: theme.text, fontWeight: '600' }}>₦{cost.toLocaleString()}</Text>
+                    </Text>
+                    <Text style={{ fontSize: 12, color: theme.textMuted }}>
+                      Sell: <Text style={{ color: theme.text, fontWeight: '600' }}>₦{sell.toLocaleString()}</Text>
+                    </Text>
+                    <Text style={{ fontSize: 12, color: theme.textMuted }}>
+                      Profit:{' '}
+                      <Text style={{ color: profit > 0 ? theme.success : profit < 0 ? theme.danger : theme.textMuted, fontWeight: '600' }}>
+                        ₦{profit.toLocaleString()}{profit > 0 ? ` (${marginPct.toFixed(1)}%)` : ''}
+                      </Text>
+                    </Text>
                   </View>
-                )}
-              </View>
-              <View style={{ alignItems: 'flex-end', flexDirection: 'row', gap: 12 }}>
-                <View>
-                  <Text style={{ fontSize: 16, fontWeight: 'bold', color: theme.success }}>₦{itemValue.toLocaleString()}</Text>
-                  <Text style={{ fontSize: 10, color: theme.textMuted }}>Total Value</Text>
+                  {packs.length > 0 && (
+                    <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 4, marginTop: 6 }}>
+                      {packs.slice(0, 3).map((p, idx) => (
+                        <View key={p.id || idx} style={{ backgroundColor: '#2563EB15', paddingHorizontal: 6, paddingVertical: 2, borderRadius: 4 }}>
+                          <Text style={{ fontSize: 10, color: '#2563EB', fontWeight: '600' }}>
+                            {p.pack_name} x{p.multiplier} — ₦{Number(p.selling_price).toLocaleString()}
+                          </Text>
+                        </View>
+                      ))}
+                      {packs.length > 3 && (
+                        <View style={{ paddingHorizontal: 6, paddingVertical: 2 }}>
+                          <Text style={{ fontSize: 10, color: theme.textMuted }}>+{packs.length - 3} more</Text>
+                        </View>
+                      )}
+                    </View>
+                  )}
                 </View>
-                {canEdit && <Ionicons name="chevron-forward" size={20} color={theme.textMuted} style={{ alignSelf: 'center' }} />}
+                <View style={{ backgroundColor: status.color + '20', paddingHorizontal: 8, paddingVertical: 4, borderRadius: 12, marginLeft: 8 }}>
+                  <Text style={{ fontSize: 10, color: status.color, fontWeight: '700' }}>{status.icon} {status.label}</Text>
+                </View>
               </View>
-            </TouchableOpacity>
+
+              {canEdit && (
+                <View style={{ flexDirection: 'row', gap: 6, marginTop: 12, paddingTop: 10, borderTopWidth: 1, borderTopColor: theme.border }}>
+                  <TouchableOpacity
+                    style={{ flex: 1, paddingVertical: 8, borderRadius: 6, backgroundColor: theme.primary + '15', alignItems: 'center', flexDirection: 'row', justifyContent: 'center', gap: 4 }}
+                    onPress={() => navigation.navigate('AdjustStock', { item })}
+                  >
+                    <Ionicons name="swap-vertical" size={14} color={theme.primary} />
+                    <Text style={{ fontSize: 11, color: theme.primary, fontWeight: '600' }}>Adjust</Text>
+                  </TouchableOpacity>
+                  <TouchableOpacity
+                    style={{ flex: 1, paddingVertical: 8, borderRadius: 6, backgroundColor: theme.primary + '15', alignItems: 'center', flexDirection: 'row', justifyContent: 'center', gap: 4 }}
+                    onPress={() => navigation.navigate('AddEditInventory', { item })}
+                  >
+                    <Ionicons name="create-outline" size={14} color={theme.primary} />
+                    <Text style={{ fontSize: 11, color: theme.primary, fontWeight: '600' }}>Edit</Text>
+                  </TouchableOpacity>
+                  <TouchableOpacity
+                    style={{ flex: 1, paddingVertical: 8, borderRadius: 6, backgroundColor: theme.danger + '15', alignItems: 'center', flexDirection: 'row', justifyContent: 'center', gap: 4 }}
+                    onPress={() => handleDelete(item)}
+                  >
+                    <Ionicons name="trash-outline" size={14} color={theme.danger} />
+                    <Text style={{ fontSize: 11, color: theme.danger, fontWeight: '600' }}>Delete</Text>
+                  </TouchableOpacity>
+                </View>
+              )}
+            </View>
           );
         }}
       />
-
-      {/* ★ FIXED: Hide FAB for Cashiers */}
-      {canEdit && (
-        <TouchableOpacity
-          style={[styles.fab, { backgroundColor: theme.primary }]}
-          onPress={() => navigation.navigate('AddEditInventory')}
-        >
-          <Ionicons name="add" size={30} color="#fff" />
-        </TouchableOpacity>
-      )}
     </View>
   );
 };
@@ -467,7 +531,6 @@ export const InventoryScreen = ({ navigation }) => {
 const styles = StyleSheet.create({
   center: { flex: 1, justifyContent: 'center', alignItems: 'center' },
   sectionTitle: { fontSize: 16, fontWeight: 'bold', marginTop: 16, marginBottom: 8 },
-  invCard: { flexDirection: 'row', padding: 16, borderRadius: 12, marginBottom: 8, alignItems: 'center', borderWidth: 1 },
+  invCard: { padding: 16, borderRadius: 12, marginBottom: 8, borderWidth: 1 },
   statCard: { width: '48%', padding: 12, borderRadius: 12, borderWidth: 1, marginBottom: 12 },
-  fab: { position: 'absolute', bottom: 24, right: 24, width: 60, height: 60, borderRadius: 30, justifyContent: 'center', alignItems: 'center', shadowColor: '#000', shadowOpacity: 0.3, shadowRadius: 5, elevation: 8 },
 });
