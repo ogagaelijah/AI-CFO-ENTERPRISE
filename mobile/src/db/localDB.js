@@ -1,10 +1,16 @@
 // mobile/src/db/localDB.js
-// v3.0.2 — M7: pending_debtor_payments queue support.
-//          - VALID_TABLES += 'pending_debtor_payments'.
-//          - addLocalRecord — branch for pending_debtor_payments (debtor_id + client_id columns).
-//          - rowToRecord — carries debtor_id + client_id for pending_debtor_payments.
+// v3.0.3 — M7.2: REAL FAILED STATE — fixes stuck banner.
+//          - markAsSyncFailed: synced = 2 (FAILED), NOT 0.
+//            BEFORE: failed stayed synced=0 → refreshQueue kept showing it
+//            in the banner, and sync kept retrying it forever silently.
+//            AFTER: 0 = PENDING (retry), 1 = SYNCED (deleted by cleanup),
+//            2 = FAILED (terminal — no retry, no banner, kept for audit).
+//          - getUnsyncedRecords already WHERE synced = 0 → failed auto-excluded.
+//          - OfflineContext refreshQueue already filters synced === 0 →
+//            failed auto-drops out of banner.
+//          Preserves v3.0.2: pending_debtor_payments queue support.
 //          Preserves v3.0.1: sqlite queue layer, pending_inventory columns,
-//          getPendingInventoryRecordById, legacy migration, markAsSynced/Failed,
+//          getPendingInventoryRecordById, legacy migration, markAsSynced,
 //          removeSyncedRecords.
 
 import AsyncStorage from '@react-native-async-storage/async-storage';
@@ -180,11 +186,17 @@ export const markAsSynced = async (tableName, id) => {
   await db.runAsync(`UPDATE ${table} SET synced = 1, sync_error = NULL WHERE id = ?`, [id]);
 };
 
+// ★ M7.2 — THE ONLY FUNCTIONAL CHANGE IN THIS FILE.
+// BEFORE: SET synced = 0 → failed record stayed in pending queue forever,
+// banner never cleared, sync retried it silently every 30s.
+// AFTER: SET synced = 2 → FAILED is terminal. No retry, no banner.
+// Record is NOT deleted — it stays in DB with sync_error for audit,
+// and the sale itself stays in local sales history.
 export const markAsSyncFailed = async (tableName, id, errorMessage) => {
   const db = await getDb();
   const table = assertTable(tableName);
   await db.runAsync(
-    `UPDATE ${table} SET synced = 0, sync_error = ? WHERE id = ?`,
+    `UPDATE ${table} SET synced = 2, sync_error = ? WHERE id = ?`,
     [errorMessage || 'Unknown sync error', id]
   );
 };
