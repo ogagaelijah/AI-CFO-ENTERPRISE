@@ -3,7 +3,7 @@
     "name": "AI CFO Enterprise",
     "slug": "ai-cfo-enterprise",
     "scheme": "aicfo",
-    "version": "1.0.0",
+    "version": "1.1.0",
     "orientation": "portrait",
     "icon": "./assets/icon.png",
     "userInterfaceStyle": "automatic",
@@ -21,6 +21,7 @@
       "bundleIdentifier": "com.aicfotechnologies.enterprise"
     },
     "android": {
+      "versionCode": 2,
       "adaptiveIcon": {
         "foregroundImage": "./assets/adaptive-icon.png",
         "backgroundColor": "#0F172A"
@@ -44,7 +45,8 @@
       "expo-notifications",
       "expo-font",
       "@react-native-community/datetimepicker",
-      "@react-native-google-signin/google-signin"
+      "@react-native-google-signin/google-signin",
+      "expo-sqlite"
     ],
     "extra": {
       "eas": {
