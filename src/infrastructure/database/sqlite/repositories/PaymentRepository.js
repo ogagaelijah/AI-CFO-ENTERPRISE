@@ -1,5 +1,11 @@
 // src/infrastructure/database/sqlite/repositories/PaymentRepository.js
-// Postgres async. Same logic as SQLite.
+// v1.1.0 — M7 gate: payment idempotency support.
+//          - create accepts client_id (clientId ?? client_id) and inserts it.
+//          - findByClientId(businessId, clientId) — payment idempotency lookup.
+//          - _hydrate carries clientId (Payment entity v1.1.0 has it).
+//          Preserves: _toISOString, findByBusinessId/findByUserId/findByReference,
+//          findByDateRange, getNetCashBefore, getCashFlowForDate, getSummary,
+//          update, delete, countByFilters, _hydrate for all fields.
 
 const BaseRepository = require('./BaseRepository');
 const Payment = require('../../../../domain/entities/Payment');
@@ -27,11 +33,13 @@ class PaymentRepository extends BaseRepository {
     }
 
     async create(paymentData) {
+        const clientId = paymentData.clientId ?? paymentData.client_id ?? null;
+
         const result = await this._query(
             `INSERT INTO payments (
                 business_id, user_id, payment_type, amount, reference_type, reference_id,
-                payment_date, payment_method, reference_number, notes, metadata
-            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+                payment_date, payment_method, reference_number, notes, metadata, client_id
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
             RETURNING id`,
             [
                 paymentData.businessId,
@@ -45,9 +53,20 @@ class PaymentRepository extends BaseRepository {
                 paymentData.referenceNumber || null,
                 paymentData.notes || '',
                 JSON.stringify(paymentData.metadata || {}),
+                clientId,
             ]
         );
         return this.findById(result.rows[0].id);
+    }
+
+    async findByClientId(businessId, clientId) {
+        if (!clientId) return null;
+        const result = await this._query(
+            'SELECT * FROM payments WHERE business_id = $1 AND client_id = $2 LIMIT 1',
+            [businessId, clientId]
+        );
+        if (!result.rows[0]) return null;
+        return this._hydrate(result.rows[0]);
     }
 
     async findById(id) {
@@ -206,14 +225,6 @@ class PaymentRepository extends BaseRepository {
         return this.getNetCashBefore(businessId, beforeDate);
     }
 
-    /**
-     * Cash in/out for a specific date (or date range).
-     * Returns { cashIn, cashOut } — the sum of all payments by direction.
-     *
-     * @param {number} businessId
-     * @param {string} startDate - YYYY-MM-DD
-     * @param {string} [endDate] - YYYY-MM-DD (defaults to startDate for single-day)
-     */
     async getCashFlowForDate(businessId, startDate, endDate = null) {
         if (!businessId || !startDate) {
             return { cashIn: 0, cashOut: 0 };
@@ -394,6 +405,7 @@ class PaymentRepository extends BaseRepository {
             referenceNumber: row.reference_number,
             notes: row.notes,
             metadata: row.metadata ? (typeof row.metadata === 'string' ? JSON.parse(row.metadata) : row.metadata) : {},
+            clientId: row.client_id ?? null,
             createdAt: new Date(row.created_at),
             updatedAt: new Date(row.updated_at),
         });

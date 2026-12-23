@@ -1,8 +1,14 @@
 // src/interfaces/http/routes/debtorRoutes.js
-// v1.3.1-prod — Error classification: user errors return 400/404/409, not 500.
-// v1.3.0-prod — Write routes require OWNER/ADMIN/MANAGER. Payment adds CASHIER.
-// v1.2.0-prod — Accepts ?search= query param.
-// v1.1.0-prod — Pagination on GET /.
+// v1.4.1 — M7 gate: offline-replica support.
+//          FIX vs v1.4.0: removed hasMore from GET /?since= response.
+//          Mobile pull terminates on returned.length < limit — hasMore was
+//          redundant and length === limit caused one extra empty pull when
+//          the last page was exactly full. Since-path now returns
+//          data { debtors } + serverTime only.
+//          Preserves v1.4.0: ?since= → findByBusinessIdSince, POST / idempotent
+//          create (clientId), POST /:id/payment idempotent, DELETE soft delete,
+//          GET /:id 404 for deleted, classifyError, active/overdue/summary,
+//          role guards, payment role includes CASHIER, invalidateAfterWrite.
 
 const express = require('express');
 const router = express.Router();
@@ -40,16 +46,30 @@ function classifyError(error) {
 }
 
 // =============================================
-// GET /api/debtors?page=1&limit=50&search=YGY
+// GET /api/debtors?page=1&limit=50&search=YGY  (or ?since=… for sync)
 // =============================================
 router.get('/', async (req, res) => {
     try {
         const userId = req.user.id;
         const businessId = req.user.businessId;
-        const { status, customerType, search } = req.query;
+        const { status, customerType, search, since } = req.query;
 
         if (!businessId) {
             return res.status(400).json({ success: false, message: 'Business context required' });
+        }
+
+        // ★ M7: sync path — since present → bypass pagination → cursor-safe pull.
+        if (since) {
+            const limit = parseInt(req.query.limit) || 500;
+            const offset = parseInt(req.query.offset) || 0;
+            const debtors = await debtorRepo.findByBusinessIdSince(businessId, since, { limit, offset });
+            return res.json({
+                success: true,
+                data: {
+                    debtors: debtors || [],
+                },
+                serverTime: new Date().toISOString(),
+            });
         }
 
         const { page, limit, offset } = parsePagination(req.query);
@@ -194,6 +214,22 @@ router.post('/', requireRole(...WRITE_ROLES), invalidateAfterWrite, async (req, 
 
         const { customerName, totalOwed, dueDate, customerType = 'CUSTOMER', notes = '' } = req.body;
 
+        // ★ M7: idempotency key — clientId / client_id only (never id).
+        const clientId = req.body.clientId ?? req.body.client_id ?? null;
+
+        // Fast path — retried offline create returns the existing debtor.
+        if (clientId) {
+            const existing = await debtorRepo.findByClientId(businessId, clientId);
+            if (existing) {
+                return res.status(200).json({
+                    success: true,
+                    message: 'Debtor already exists (idempotent sync)',
+                    data: existing,
+                    isDuplicate: true,
+                });
+            }
+        }
+
         if (!customerName) {
             return res.status(400).json({ success: false, message: 'Customer name is required' });
         }
@@ -211,12 +247,13 @@ router.post('/', requireRole(...WRITE_ROLES), invalidateAfterWrite, async (req, 
             due_date: dueDate || null,
             customer_type: customerType,
             notes: notes || null,
+            client_id: clientId,
         });
 
         res.status(201).json({
             success: true,
             message: 'Debtor created successfully',
-            data: debtor
+            data: debtor,
         });
     } catch (error) {
         console.error('❌ Error creating debtor:', error);
@@ -234,6 +271,9 @@ router.post('/:id/payment', requireRole(...PAYMENT_ROLES), invalidateAfterWrite,
         const businessId = req.user.businessId;
         const { amount, notes = '', paymentMethod = 'CASH' } = req.body;
 
+        // ★ M7: payment idempotency key — clientId / client_id only.
+        const clientId = req.body.clientId ?? req.body.client_id ?? null;
+
         if (!businessId) {
             return res.status(400).json({ success: false, message: 'Business context required' });
         }
@@ -249,7 +289,22 @@ router.post('/:id/payment', requireRole(...PAYMENT_ROLES), invalidateAfterWrite,
         const result = await recordDebtorPaymentUseCase.execute({
             userId, businessId, debtorId, amount,
             paymentDate: new Date(), notes, paymentMethod,
+            clientId,
         });
+
+        // ★ M7: idempotent retry — return 200 with the existing payment, no double balance change.
+        if (result.isDuplicate) {
+            return res.status(200).json({
+                success: true,
+                message: 'Payment already recorded (idempotent sync)',
+                data: {
+                    debtor: result.debtor,
+                    payment: result.payment,
+                    remainingBalance: result.remainingBalance,
+                },
+                isDuplicate: true,
+            });
+        }
 
         res.json({
             success: true,
@@ -280,13 +335,23 @@ router.delete('/:id', requireRole(...WRITE_ROLES), invalidateAfterWrite, async (
             return res.status(400).json({ success: false, message: 'Invalid debtor ID' });
         }
 
-        const existing = await debtorRepo.findById(debtorId);
+        const existing = await debtorRepo.findById(debtorId, { includeDeleted: true });
         if (!existing) {
             return res.status(404).json({ success: false, message: 'Debtor not found' });
         }
         if (existing.business_id !== businessId && existing.user_id !== userId) {
             return res.status(403).json({ success: false, message: 'Access denied' });
         }
+
+        // Already soft-deleted → idempotent success.
+        if (existing.deleted_at) {
+            return res.json({
+                success: true,
+                message: 'Debtor already deleted',
+                isDuplicate: true,
+            });
+        }
+
         if (existing.balance_remaining > 0 && existing.status !== 'PAID') {
             return res.status(400).json({
                 success: false,
@@ -294,7 +359,11 @@ router.delete('/:id', requireRole(...WRITE_ROLES), invalidateAfterWrite, async (
             });
         }
 
-        await debtorRepo.delete(debtorId);
+        // ★ M7: soft delete (sets deleted_at + updated_at; since-pull propagates tombstone).
+        const deleted = await debtorRepo.softDelete(debtorId);
+        if (!deleted) {
+            return res.status(404).json({ success: false, message: 'Debtor not found' });
+        }
         res.json({ success: true, message: 'Debtor deleted successfully' });
     } catch (error) {
         console.error('❌ Error deleting debtor:', error);
