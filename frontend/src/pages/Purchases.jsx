@@ -1,5 +1,10 @@
 // frontend/src/pages/Purchases.jsx
-// v1.2.0-prod — Opens PurchaseDetailModal immediately to eliminate perceived latency.
+// v1.2.1-prod — Match mobile PARTIAL rule (PurchasesScreen v2.1.1).
+//          FIX: handlePartialConfirm now blocks amount >= totalCost (was only >).
+//               PARTIAL + full amount = PAID, not PARTIAL with 0 balance.
+//               Sales web v1.5.2 already does this. Mobile already does this.
+//          Preserves: instant detail modal, summary, table, edit/delete (now allowed
+//          by backend purchaseRoutes v2.5.0), confirm + partial flow.
 
 import { useState, useEffect } from 'react';
 import { useAuth } from '../context/AuthContext';
@@ -144,8 +149,10 @@ const Purchases = () => {
     
     const totalCost = (confirmData.items || []).reduce((sum, item) => sum + (parseFloat(item.quantity) * parseFloat(item.unitCost)), 0);
     
-    if (amount > totalCost) {
-      setError(`Payment amount (₦${amount.toLocaleString()}) exceeds total (₦${totalCost.toLocaleString()})`);
+    // ★ v1.2.1 — match mobile: PARTIAL must be STRICTLY < total.
+    // PARTIAL + full amount = PAID, not PARTIAL with 0 balance. Was only > blocked.
+    if (amount >= totalCost) {
+      setError(`For partial payment, amount must be greater than 0 and less than total of ₦${totalCost.toLocaleString()}. Choose PAID for full payment.`);
       return;
     }
     

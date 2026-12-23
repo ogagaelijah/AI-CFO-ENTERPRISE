@@ -1,7 +1,17 @@
 // mobile/App.js
-// v2.5.0-prod — Fixes React Navigation Fragment crash.
-// v2.4.0-prod — Adds GoogleOnboarding screen.
-// v2.3.0-prod — Adds Partner Screens.
+// v2.7.0 — M7 debtors replica (M6 + M7 locked).
+//          - v2.7.0: DebtorsScreen v3.0.1 (offline-first, useFocusEffect refetch).
+//          - v2.6.1: Phase 1 inventory lock (see below).
+//          - v2.6.0: Registers AddStock, Restock, AdjustStock modal screens.
+//          - v2.5.0: Fixes React Navigation Fragment crash.
+//          - v2.4.0: Adds GoogleOnboarding screen.
+//          - v2.3.0: Adds Partner Screens.
+//          - Phase 1 locked files:
+//            InventoryScreen v3.0.1, AddEditInventoryScreen v3.0.2,
+//            AddStockScreen v3.0.1, RestockScreen v3.0.1, AdjustStockScreen v3.0.1.
+//          - Required inventory routes (all must stay registered):
+//            AddEditInventory, AddStock, Restock, AdjustStock — all presentation: 'modal'.
+//          - Do not remove any of the 4 inventory routes — InventoryScreen v3.0.1 navigates to all 4.
 
 import React, { useEffect, useRef } from 'react';
 import { NavigationContainer, DefaultTheme, DarkTheme, createNavigationContainerRef } from '@react-navigation/native';
@@ -26,6 +36,9 @@ import { InventoryScreen } from './src/screens/InventoryScreen';
 import { DebtorsScreen } from './src/screens/DebtorsScreen';
 import { NotificationsScreen } from './src/screens/NotificationsScreen';
 import { AddEditInventoryScreen } from './src/screens/AddEditInventoryScreen';
+import { AddStockScreen } from './src/screens/AddStockScreen';
+import { RestockScreen } from './src/screens/RestockScreen';
+import { AdjustStockScreen } from './src/screens/AdjustStockScreen';
 import { SettingsScreen } from './src/screens/SettingsScreen';
 import { TeamManagementScreen } from './src/screens/TeamManagementScreen';
 import { ProfileScreen } from './src/screens/ProfileScreen';
@@ -82,7 +95,7 @@ function MainTabs() {
 function AppNavigator() {
   const { user, isLoading } = useAuth();
   const { isDark, theme } = useTheme();
-  
+
   const notificationListener = useRef();
   const responseListener = useRef();
 
@@ -94,7 +107,7 @@ function AppNavigator() {
     responseListener.current = Notifications.addNotificationResponseReceivedListener(response => {
       const data = response.notification.request.content.data;
       console.log('Notification tapped, payload:', data);
-      
+
       if (navigationRef.isReady()) {
         try {
           if (data?.screen === 'History') {
@@ -155,6 +168,9 @@ function AppNavigator() {
             <Stack.Screen name="Main" component={MainTabs} />
             <Stack.Screen name="Notifications" component={NotificationsScreen} options={{ presentation: 'modal' }} />
             <Stack.Screen name="AddEditInventory" component={AddEditInventoryScreen} options={{ presentation: 'modal' }} />
+            <Stack.Screen name="AddStock" component={AddStockScreen} options={{ presentation: 'modal' }} />
+            <Stack.Screen name="Restock" component={RestockScreen} options={{ presentation: 'modal' }} />
+            <Stack.Screen name="AdjustStock" component={AdjustStockScreen} options={{ presentation: 'modal' }} />
             <Stack.Screen name="Settings" component={SettingsScreen} />
             <Stack.Screen name="TeamManagement" component={TeamManagementScreen} />
             <Stack.Screen name="Profile" component={ProfileScreen} />
@@ -163,7 +179,7 @@ function AppNavigator() {
             <Stack.Screen name="PurchasesHistory" component={PurchasesHistoryScreen} />
             <Stack.Screen name="Creditors" component={CreditorsScreen} />
             <Stack.Screen name="AddCreditor" component={AddCreditorScreen} options={{ presentation: 'modal' }} />
-            
+
             <Stack.Screen name="PartnerDashboard" component={PartnerDashboardScreen} options={{ headerShown: true, title: 'Partner Dashboard' }} />
             <Stack.Screen name="ApplyPartner" component={ApplyPartnerScreen} options={{ headerShown: true, title: 'Partner Program' }} />
 

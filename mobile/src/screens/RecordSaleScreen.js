@@ -1,53 +1,176 @@
 // mobile/src/screens/RecordSaleScreen.js
-// v3.2.0-prod — Allows decimals in quantity inputs.
+// v4.0.2 — M6 Step 4: replica-sourced picker + offline outbox + sale replica upsert.
+//          FIX vs v4.0.1:
+//           1. Picker refetches on EVERY focus (useFocusEffect), not just on mount.
+//              Was: useEffect [] — if you opened Record Sale once, then added an
+//              item offline, then came back, the picker still showed the old
+//              list and the temp item was missing. Now temp items appear.
+//           2. fetchInventory: noCacheOffline now uses the replica just read,
+//              not stale `inventory` state (was always one render behind).
+//          Preserves v4.0.1: temp -> local_ rewrite, temp forces queue path,
+//          optimistic stock decrement, pull -> replica when online,
+//          _displayTotal/_displayItems, clientId, packs, decimals,
+//          paid/partial/dueDays, readOnly guard.
 
-import React, { useState, useEffect } from 'react';
+import React, { useState, useCallback } from 'react';
 import { View, Text, StyleSheet, TextInput, TouchableOpacity, ScrollView, Alert, ActivityIndicator, Modal, FlatList, KeyboardAvoidingView, Platform } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
+import { useFocusEffect } from '@react-navigation/native';
 import api from '../services/api';
 import { useAuth } from '../context/AuthContext';
 import { useOffline } from '../context/OfflineContext';
 import { useTheme } from '../context/ThemeContext';
+import { generateUUID } from '../db/localDB';
+import { getDb } from '../db/sqlite';
+import { getInventoryFromReplica, pullInventory } from '../db/replicaRepository';
+
+async function upsertSaleReplica(sale) {
+  if (!sale || sale.id == null) return;
+  const db = await getDb();
+  await db.runAsync(
+    `INSERT INTO sales_history
+       (id, client_id, business_id, customer_name, customer_id, customer_type,
+        item_name, items, quantity, unit_price, total_price, unit_cost, cogs,
+        gross_profit, margin_percentage, amount_paid, balance_remaining,
+        payment_status, sale_date, invoice_no, notes, base_qty, sold_unit,
+        unit_multiplier, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(id) DO UPDATE SET
+       customer_name = excluded.customer_name,
+       items = excluded.items,
+       total_price = excluded.total_price,
+       cogs = excluded.cogs,
+       gross_profit = excluded.gross_profit,
+       amount_paid = excluded.amount_paid,
+       balance_remaining = excluded.balance_remaining,
+       payment_status = excluded.payment_status,
+       sale_date = excluded.sale_date,
+       notes = excluded.notes,
+       updated_at = excluded.updated_at`,
+    [
+      sale.id,
+      sale.client_id ?? sale.clientId ?? null,
+      sale.business_id ?? null,
+      sale.customer_name ?? null,
+      sale.customer_id ?? null,
+      sale.customer_type ?? 'CUSTOMER',
+      sale.item_name ?? '',
+      typeof sale.items === 'string' ? sale.items : JSON.stringify(sale.items || []),
+      Number(sale.quantity) || 0,
+      Number(sale.unit_price) || 0,
+      Number(sale.total_price) || 0,
+      Number(sale.unit_cost) || 0,
+      Number(sale.cogs) || 0,
+      Number(sale.gross_profit) || 0,
+      Number(sale.margin_percentage) || 0,
+      Number(sale.amount_paid) || 0,
+      Number(sale.balance_remaining) || 0,
+      sale.payment_status ?? 'UNPAID',
+      sale.sale_date ?? null,
+      sale.invoice_no ?? null,
+      sale.notes ?? null,
+      Number(sale.base_qty) || 0,
+      sale.sold_unit ?? 'Piece',
+      Number(sale.unit_multiplier) || 1,
+      sale.updated_at ?? new Date().toISOString(),
+    ]
+  );
+}
+
+function saleInventoryRef(invRow) {
+  if (!invRow) return null;
+  const idNum = Number(invRow.id);
+  if (Number.isFinite(idNum) && idNum > 0) return idNum;
+  const cid = invRow.client_id || invRow.clientId || null;
+  if (cid) return `local_${cid}`;
+  return null;
+}
+
+function resolveMultiplier(invRow, soldUnit) {
+  const baseUnit = invRow?.base_unit || 'Piece';
+  if (!soldUnit || soldUnit === baseUnit) return 1;
+  const pack = (invRow?.packs || []).find(p => (p.pack_name || p.packName) === soldUnit);
+  return Number(pack?.multiplier) || 1;
+}
+
+async function applyReplicaSaleDelta(saleItems, inventoryRows) {
+  const db = await getDb();
+  for (const it of saleItems) {
+    const ref = it.inventoryId;
+    if (ref == null) continue;
+    let row = null;
+    if (typeof ref === 'number' || /^-?\d+$/.test(String(ref))) {
+      row = inventoryRows.find(r => String(r.id) === String(ref));
+    } else if (typeof ref === 'string' && ref.startsWith('local_')) {
+      const cid = ref.slice(6);
+      row = inventoryRows.find(r => String(r.client_id || r.clientId || '') === cid);
+    }
+    if (!row) continue;
+    const mult = resolveMultiplier(row, it.soldUnit || 'Piece');
+    const baseQty = (Number(it.quantity) || 0) * mult;
+    const newQty = Math.max(0, (Number(row.quantity) || 0) - baseQty);
+    await db.runAsync(
+      `UPDATE inventory SET quantity = ?, updated_at = ?, synced = 0 WHERE id = ?`,
+      [newQty, new Date().toISOString(), row.id]
+    );
+  }
+}
 
 export const RecordSaleScreen = ({ navigation }) => {
   const { user, isReadOnly } = useAuth();
-  const { addSaleToQueue } = useOffline();
+  const { addSaleToQueue, isOnline } = useOffline();
   const { theme } = useTheme();
   const [inventory, setInventory] = useState([]);
   const [loading, setLoading] = useState(true);
-  
+  const [usingCache, setUsingCache] = useState(false);
+  const [noCacheOffline, setNoCacheOffline] = useState(false);
+
   const [customerName, setCustomerName] = useState('');
   const [customerPhone, setCustomerPhone] = useState('');
-  
+
   const [paymentStatus, setPaymentStatus] = useState('PAID');
   const [amountPaid, setAmountPaid] = useState('');
-  const [dueDays, setDueDays] = useState(3); 
-  const [items, setItems] = useState([{ name: '', quantity: '', price: '', unitMultiplier: 1, soldUnit: 'Piece', inventoryId: null, costPrice: '' }]);
+  const [dueDays, setDueDays] = useState(3);
+  const [items, setItems] = useState([{ name: '', quantity: '', price: '', soldUnit: 'Piece', inventoryId: null }]);
 
   const [showItemModal, setShowItemModal] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [activeItemIndex, setActiveItemIndex] = useState(null);
 
-  useEffect(() => { 
-    if (!isReadOnly) {
-      fetchInventory(); 
-    } else {
-      setLoading(false);
-    }
-  }, [isReadOnly]);
-
-  const fetchInventory = async () => {
+  const fetchInventory = useCallback(async () => {
     try {
-      const res = await api.get('/inventory?limit=1000');
-      const fetchedItems = res.data?.data?.items || res.data?.data || res.data || [];
-      setInventory(Array.isArray(fetchedItems) ? fetchedItems : []);
-    } catch (error) {
-      console.error('Inventory fetch error:', error);
-      Alert.alert('Error', 'Failed to load inventory. Check your connection.');
+      if (isOnline) {
+        try { await pullInventory(); } catch (e) { console.log('[RecordSale] pull failed, using replica:', e.message); }
+      }
+      const replica = await getInventoryFromReplica();
+      if (Array.isArray(replica) && replica.length > 0) {
+        setInventory(replica);
+        setUsingCache(true);
+        // ★ v4.0.2: use replica just read, not stale inventory state.
+        setNoCacheOffline(false);
+      } else {
+        setInventory([]);
+        setNoCacheOffline(!isOnline);
+      }
+    } catch (e) {
+      console.log('[RecordSale] replica read failed:', e.message);
+      setNoCacheOffline(!isOnline);
     } finally {
       setLoading(false);
     }
-  };
+  }, [isOnline]);
+
+  // ★ v4.0.2 FIX: refetch on every focus — temp items added offline since last
+  // visit now appear in the picker. Was useEffect [] (mount only).
+  useFocusEffect(
+    useCallback(() => {
+      if (!isReadOnly) {
+        fetchInventory();
+      } else {
+        setLoading(false);
+      }
+    }, [isReadOnly, fetchInventory])
+  );
 
   const findMatchedItem = (typedName) => {
     if (!typedName) return null;
@@ -61,39 +184,47 @@ export const RecordSaleScreen = ({ navigation }) => {
     if (field === 'name') {
       const matchedItem = findMatchedItem(value);
       if (matchedItem) {
-        newItems[index].inventoryId = matchedItem.id;
+        const baseUnit = matchedItem.base_unit || 'Piece';
+        newItems[index].inventoryId = saleInventoryRef(matchedItem);
         newItems[index].price = String(matchedItem.selling_price || '');
-        newItems[index].costPrice = String(matchedItem.cost_price || '');
-        newItems[index].unitMultiplier = 1;
-        newItems[index].soldUnit = 'Piece';
+        newItems[index].soldUnit = baseUnit;
       } else {
         newItems[index].inventoryId = null;
+        newItems[index].soldUnit = 'Piece';
       }
     }
     setItems(newItems);
   };
 
-  const handlePackSelect = (index, packName, multiplier, packPrice) => {
+  const handlePackSelect = (index, unitName, packPrice) => {
     const newItems = [...items];
     const matchedItem = findMatchedItem(newItems[index].name);
-    
-    newItems[index].unitMultiplier = multiplier;
-    newItems[index].soldUnit = packName;
-    
-    if (multiplier === 1) {
+    const baseUnit = matchedItem?.base_unit || 'Piece';
+    newItems[index].soldUnit = unitName;
+    if (unitName === baseUnit) {
       newItems[index].price = String(matchedItem?.selling_price || '');
-      newItems[index].costPrice = String(matchedItem?.cost_price || '');
     } else {
       newItems[index].price = String(packPrice || '');
-      newItems[index].costPrice = String((matchedItem?.cost_price || 0) * multiplier);
     }
-    
     setItems(newItems);
   };
 
-  const addItem = () => setItems([...items, { name: '', quantity: '', price: '', unitMultiplier: 1, soldUnit: 'Piece', inventoryId: null, costPrice: '' }]);
+  const addItem = () => setItems([...items, { name: '', quantity: '', price: '', soldUnit: 'Piece', inventoryId: null }]);
   const removeItem = (index) => items.length > 1 && setItems(items.filter((_, i) => i !== index));
-  const calculateTotal = () => items.reduce((sum, item) => sum + ((parseFloat(item.quantity) || 0) * (parseFloat(item.price) || 0)), 0);
+
+  const getEffectivePrice = (item) => {
+    const p = parseFloat(item.price);
+    if (!isNaN(p)) return p;
+    const matched = findMatchedItem(item.name);
+    if (!matched) return 0;
+    const baseUnit = matched.base_unit || 'Piece';
+    if (item.soldUnit && item.soldUnit !== baseUnit) {
+      const pack = (matched.packs || []).find(x => x.pack_name === item.soldUnit);
+      if (pack) return Number(pack.selling_price) || 0;
+    }
+    return Number(matched.selling_price) || 0;
+  };
+  const calculateTotal = () => items.reduce((sum, item) => sum + ((parseFloat(item.quantity) || 0) * getEffectivePrice(item)), 0);
 
   const openItemSelector = (index) => {
     setActiveItemIndex(index);
@@ -103,19 +234,18 @@ export const RecordSaleScreen = ({ navigation }) => {
 
   const handleSelectItem = (selectedInventoryItem) => {
     if (activeItemIndex === null) return;
+    const baseUnit = selectedInventoryItem.base_unit || 'Piece';
     const newItems = [...items];
     newItems[activeItemIndex].name = selectedInventoryItem.item_name;
-    newItems[activeItemIndex].inventoryId = selectedInventoryItem.id;
+    newItems[activeItemIndex].inventoryId = saleInventoryRef(selectedInventoryItem);
     newItems[activeItemIndex].price = String(selectedInventoryItem.selling_price || '');
-    newItems[activeItemIndex].costPrice = String(selectedInventoryItem.cost_price || '');
-    newItems[activeItemIndex].unitMultiplier = 1;
-    newItems[activeItemIndex].soldUnit = 'Piece';
+    newItems[activeItemIndex].soldUnit = baseUnit;
     setItems(newItems);
     setShowItemModal(false);
     setActiveItemIndex(null);
   };
 
-  const filteredInventory = inventory.filter(item => 
+  const filteredInventory = inventory.filter(item =>
     item.item_name?.toLowerCase().includes(searchQuery.toLowerCase())
   );
 
@@ -132,42 +262,70 @@ export const RecordSaleScreen = ({ navigation }) => {
 
     try {
       setLoading(true);
+      const clientId = generateUUID();
+      const saleItems = validItems.map(i => ({
+        name: i.name.trim(),
+        quantity: parseFloat(i.quantity) || 1,
+        sellingPrice: (i.price === '' || i.price === null || i.price === undefined)
+          ? null
+          : parseFloat(i.price),
+        inventoryId: i.inventoryId || null,
+        soldUnit: i.soldUnit || 'Piece',
+      }));
       const payload = {
+        clientId,
+        _displayTotal: total,
+        _displayItems: validItems.map(i => ({
+          name: i.name.trim(),
+          quantity: parseFloat(i.quantity) || 1,
+          sellingPrice: getEffectivePrice(i),
+          soldUnit: i.soldUnit || 'Piece',
+        })),
         customerName: customerName.trim(),
         customerPhone: customerPhone.trim() || null,
         paymentStatus,
         amountPaid: paid,
         dueDays: (paymentStatus === 'UNPAID' || paymentStatus === 'PARTIAL') ? dueDays : null,
-        items: validItems.map(i => ({
-          name: i.name.trim(),
-          quantity: parseFloat(i.quantity),
-          sellingPrice: parseFloat(i.price),
-          inventoryId: i.inventoryId,
-          unitMultiplier: i.unitMultiplier,
-          soldUnit: i.soldUnit,
-        }))
+        items: saleItems,
       };
+
+      const hasTempItem = saleItems.some(it => typeof it.inventoryId === 'string' && it.inventoryId.startsWith('local_'));
+
+      if (!isOnline || hasTempItem) {
+        await addSaleToQueue(payload);
+        await applyReplicaSaleDelta(saleItems, inventory);
+        Alert.alert('Saved Offline', hasTempItem && isOnline
+          ? 'Sale saved. It will apply after the new item syncs.'
+          : 'No network. Sale saved and will sync when you are back online.');
+        navigation.navigate('Main', { screen: 'History' });
+        return;
+      }
 
       try {
         const res = await api.post('/sales', payload);
         if (res.data?.success) {
+          const savedSale = res.data?.data?.sale;
+          if (savedSale && savedSale.id != null) {
+            try { await upsertSaleReplica(savedSale); } catch (e) { console.log('[RecordSale] replica upsert failed:', e.message); }
+          }
+          try { await pullInventory(); } catch { await applyReplicaSaleDelta(saleItems, inventory); }
           Alert.alert('Success', 'Sale recorded successfully!');
           navigation.navigate('Main', { screen: 'History' });
         }
       } catch (networkError) {
-        if (networkError.message.includes('Network Error')) {
+        if (!networkError.response) {
           await addSaleToQueue(payload);
+          await applyReplicaSaleDelta(saleItems, inventory);
           Alert.alert('Saved Offline', 'No network. Sale saved and will sync when you are back online.');
           navigation.navigate('Main', { screen: 'History' });
-          return; 
-        } else {
-          throw networkError;
+          return;
         }
+        throw networkError;
       }
-      
+
       setCustomerName('');
       setCustomerPhone('');
-      setItems([{ name: '', quantity: '', price: '', unitMultiplier: 1, soldUnit: 'Piece', inventoryId: null, costPrice: '' }]);
+      setItems([{ name: '', quantity: '', price: '', soldUnit: 'Piece', inventoryId: null }]);
       setAmountPaid('');
       setPaymentStatus('PAID');
     } catch (error) {
@@ -194,7 +352,7 @@ export const RecordSaleScreen = ({ navigation }) => {
           <Text style={{ fontSize: 14, color: theme.textMuted, textAlign: 'center', marginBottom: 24, lineHeight: 20 }}>
             You cannot record new sales while your account is in read-only mode. Please renew your plan to continue.
           </Text>
-          <TouchableOpacity 
+          <TouchableOpacity
             style={{ backgroundColor: theme.primary, paddingVertical: 14, borderRadius: 12, width: '100%', alignItems: 'center' }}
             onPress={() => navigation.navigate('Profile')}
           >
@@ -210,18 +368,33 @@ export const RecordSaleScreen = ({ navigation }) => {
 
   return (
     <ScrollView style={[styles.container, { backgroundColor: theme.background }]} keyboardShouldPersistTaps="handled">
+      {!isOnline && !noCacheOffline && (
+        <View style={{ backgroundColor: theme.warning + '20', borderColor: theme.warning, borderWidth: 1, padding: 10, borderRadius: 10, marginTop: 8, marginBottom: 4 }}>
+          <Text style={{ color: theme.warning, fontSize: 13, fontWeight: '600', textAlign: 'center' }}>
+            Offline — using local inventory{usingCache ? ' (from replica)' : ''}. Sale will auto-sync.
+          </Text>
+        </View>
+      )}
+      {noCacheOffline && (
+        <View style={{ backgroundColor: theme.danger + '20', borderColor: theme.danger, borderWidth: 1, padding: 10, borderRadius: 10, marginTop: 8, marginBottom: 4 }}>
+          <Text style={{ color: theme.danger, fontSize: 13, fontWeight: '600', textAlign: 'center' }}>
+            Offline — no local inventory. You can still type items manually. Go online once to sync inventory.
+          </Text>
+        </View>
+      )}
+
       <Text style={[styles.sectionTitle, { color: theme.text }]}>Customer Details</Text>
       <TextInput style={[styles.input, { backgroundColor: theme.inputBg, color: theme.text, borderColor: theme.border }]} placeholder="Customer Name *" placeholderTextColor={theme.textMuted} value={customerName} onChangeText={setCustomerName} />
-      
-      <TextInput 
-        style={[styles.input, { backgroundColor: theme.inputBg, color: theme.text, borderColor: theme.border }]} 
-        placeholder="Phone Number (Optional)" 
-        placeholderTextColor={theme.textMuted} 
+
+      <TextInput
+        style={[styles.input, { backgroundColor: theme.inputBg, color: theme.text, borderColor: theme.border }]}
+        placeholder="Phone Number (Optional)"
+        placeholderTextColor={theme.textMuted}
         keyboardType="phone-pad"
-        value={customerPhone} 
-        onChangeText={setCustomerPhone} 
+        value={customerPhone}
+        onChangeText={setCustomerPhone}
       />
-      
+
       <View style={styles.statusRow}>
         {['PAID', 'PARTIAL', 'UNPAID'].map(status => (
           <TouchableOpacity key={status} style={[styles.statusBtn, { backgroundColor: theme.cardBg, borderColor: theme.border }, paymentStatus === status && { backgroundColor: theme.primary, borderColor: theme.primary }]} onPress={() => setPaymentStatus(status)}>
@@ -250,11 +423,11 @@ export const RecordSaleScreen = ({ navigation }) => {
       <Text style={[styles.sectionTitle, { color: theme.text }]}>Items</Text>
       {items.map((item, index) => {
         const matchedItem = findMatchedItem(item.name);
-        const hasPacks = matchedItem?.packs && matchedItem.packs.length > 0;
+        const baseUnit = matchedItem?.base_unit || 'Piece';
         return (
           <View key={index} style={[styles.itemCard, { backgroundColor: theme.cardBg, borderColor: theme.border }]}>
-            <TouchableOpacity 
-              style={[styles.input, { backgroundColor: theme.inputBg, borderColor: theme.border, justifyContent: 'center' }]} 
+            <TouchableOpacity
+              style={[styles.input, { backgroundColor: theme.inputBg, borderColor: theme.border, justifyContent: 'center' }]}
               onPress={() => openItemSelector(index)}
             >
               <Text style={{ color: item.name ? theme.text : theme.textMuted }}>
@@ -265,52 +438,39 @@ export const RecordSaleScreen = ({ navigation }) => {
             <View style={styles.row}>
               <View style={{ flex: 1 }}>
                 <Text style={[{ fontSize: 12, color: theme.textMuted, marginBottom: 4 }]}>Qty</Text>
-                <TextInput style={[styles.input, { backgroundColor: theme.inputBg, color: theme.text, borderColor: theme.border }]} placeholder="0" placeholderTextColor={theme.textMuted} keyboardType="numeric" value={item.quantity} onChangeText={(val) => handleItemChange(index, 'quantity', val)} />
+                <TextInput style={[styles.input, { backgroundColor: theme.inputBg, color: theme.text, borderColor: theme.border }]} placeholder="0" placeholderTextColor={theme.textMuted} keyboardType="decimal-pad" value={item.quantity} onChangeText={(val) => handleItemChange(index, 'quantity', val)} />
               </View>
               <View style={{ flex: 1, marginLeft: 8 }}>
                 <Text style={[{ fontSize: 12, color: theme.textMuted, marginBottom: 4 }]}>Price (₦)</Text>
-                <TextInput style={[styles.input, { backgroundColor: theme.inputBg, color: theme.text, borderColor: theme.border }]} placeholder="0.00" placeholderTextColor={theme.textMuted} keyboardType="numeric" value={item.price} onChangeText={(val) => handleItemChange(index, 'price', val)} />
+                <TextInput style={[styles.input, { backgroundColor: theme.inputBg, color: theme.text, borderColor: theme.border }]} placeholder="0.00" placeholderTextColor={theme.textMuted} keyboardType="decimal-pad" value={item.price} onChangeText={(val) => handleItemChange(index, 'price', val)} />
               </View>
             </View>
-            
-            {hasPacks && (
+
+            {matchedItem && (
               <View style={styles.packRow}>
                 <Text style={{ fontSize: 12, width: '100%', marginBottom: 6, color: theme.textMuted, fontWeight: '600' }}>Sell by:</Text>
-                
-                <TouchableOpacity 
-                  style={[
-                    styles.packBtn, 
-                    { backgroundColor: theme.background, borderColor: theme.border }, 
-                    item.unitMultiplier === 1 && { backgroundColor: theme.primary, borderColor: theme.primary }
-                  ]} 
-                  onPress={() => handlePackSelect(index, 'Piece', 1, matchedItem.selling_price)}
+                <TouchableOpacity
+                  style={[styles.packBtn, { backgroundColor: theme.background, borderColor: theme.border }, item.soldUnit === baseUnit && { backgroundColor: theme.primary, borderColor: theme.primary }]}
+                  onPress={() => handlePackSelect(index, baseUnit, matchedItem.selling_price)}
                 >
-                  <Text style={[{ fontSize: 12, color: theme.text, fontWeight: '500' }, item.unitMultiplier === 1 && { color: '#fff' }]}>
-                    1 {matchedItem.base_unit || 'Piece'} — ₦{Number(matchedItem.selling_price || 0).toLocaleString()}
+                  <Text style={[{ fontSize: 12, color: theme.text, fontWeight: '500' }, item.soldUnit === baseUnit && { color: '#fff' }]}>
+                    1 {baseUnit} — ₦{Number(matchedItem.selling_price || 0).toLocaleString()}
                   </Text>
                 </TouchableOpacity>
-                
-                {matchedItem.packs.map(p => (
-                  <TouchableOpacity 
-                    key={p.id || p.pack_name} 
-                    style={[
-                      styles.packBtn, 
-                      { backgroundColor: theme.background, borderColor: theme.border }, 
-                      item.unitMultiplier === p.multiplier && item.soldUnit === p.pack_name && { backgroundColor: '#2563EB', borderColor: '#2563EB' }
-                    ]} 
-                    onPress={() => handlePackSelect(index, p.pack_name, p.multiplier, p.selling_price)}
+                {(matchedItem.packs || []).map(p => (
+                  <TouchableOpacity
+                    key={p.id || p.pack_name}
+                    style={[styles.packBtn, { backgroundColor: theme.background, borderColor: theme.border }, item.soldUnit === p.pack_name && { backgroundColor: '#2563EB', borderColor: '#2563EB' }]}
+                    onPress={() => handlePackSelect(index, p.pack_name, p.selling_price)}
                   >
-                    <Text style={[
-                      { fontSize: 12, color: theme.text, fontWeight: '500' }, 
-                      item.unitMultiplier === p.multiplier && item.soldUnit === p.pack_name && { color: '#fff' }
-                    ]}>
-                      {p.pack_name} ({p.multiplier} {matchedItem.base_unit}) — ₦{Number(p.selling_price || 0).toLocaleString()}
+                    <Text style={[{ fontSize: 12, color: theme.text, fontWeight: '500' }, item.soldUnit === p.pack_name && { color: '#fff' }]}>
+                      {p.pack_name} ({p.multiplier} {baseUnit}) — ₦{Number(p.selling_price || 0).toLocaleString()}
                     </Text>
                   </TouchableOpacity>
                 ))}
               </View>
             )}
-            
+
             {items.length > 1 && (
               <TouchableOpacity onPress={() => removeItem(index)} style={styles.removeBtn}>
                 <Ionicons name="trash" size={16} color={theme.danger} />
@@ -334,7 +494,7 @@ export const RecordSaleScreen = ({ navigation }) => {
       {paymentStatus === 'PARTIAL' && (
         <View style={[styles.partialCard, { backgroundColor: theme.isDark ? '#451a03' : '#FFF9E5', borderColor: theme.warning }]}>
           <Text style={[{ fontSize: 14, fontWeight: '600', color: theme.warning, marginBottom: 8 }]}>How much are they paying?</Text>
-          <TextInput style={[styles.input, { backgroundColor: theme.inputBg, color: theme.text, borderColor: theme.border }]} placeholder="Enter Amount Paid (₦) *" placeholderTextColor={theme.textMuted} keyboardType="numeric" value={amountPaid} onChangeText={setAmountPaid} />
+          <TextInput style={[styles.input, { backgroundColor: theme.inputBg, color: theme.text, borderColor: theme.border }]} placeholder="Enter Amount Paid (₦) *" placeholderTextColor={theme.textMuted} keyboardType="decimal-pad" value={amountPaid} onChangeText={setAmountPaid} />
           <View style={{ flexDirection: 'row', justifyContent: 'space-between', marginTop: 8 }}>
             <Text style={{ color: theme.textMuted }}>Balance Remaining:</Text>
             <Text style={{ color: theme.danger, fontWeight: 'bold' }}>₦{Math.max(0, balanceRemaining).toLocaleString()}</Text>
@@ -351,39 +511,38 @@ export const RecordSaleScreen = ({ navigation }) => {
         <KeyboardAvoidingView behavior={Platform.OS === 'ios' ? 'padding' : 'height'} style={{ flex: 1 }}>
           <View style={{ flex: 1, backgroundColor: 'rgba(0,0,0,0.5)', justifyContent: 'flex-end' }}>
             <View style={{ backgroundColor: theme.cardBg, borderTopLeftRadius: 24, borderTopRightRadius: 24, height: '80%', padding: 20, paddingBottom: 60 }}>
-              
               <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 16 }}>
                 <Text style={{ fontSize: 20, fontWeight: 'bold', color: theme.text }}>Select Item</Text>
                 <TouchableOpacity onPress={() => setShowItemModal(false)}>
                   <Ionicons name="close" size={24} color={theme.textMuted} />
                 </TouchableOpacity>
               </View>
-
-              <TextInput 
-                style={[styles.input, { backgroundColor: theme.inputBg, color: theme.text, borderColor: theme.border }]} 
-                placeholder="Search inventory..." 
-                placeholderTextColor={theme.textMuted} 
-                value={searchQuery} 
-                onChangeText={setSearchQuery} 
+              <TextInput
+                style={[styles.input, { backgroundColor: theme.inputBg, color: theme.text, borderColor: theme.border }]}
+                placeholder="Search inventory..."
+                placeholderTextColor={theme.textMuted}
+                value={searchQuery}
+                onChangeText={setSearchQuery}
                 autoFocus={true}
               />
-
               <FlatList
                 data={filteredInventory}
                 keyExtractor={(item) => String(item.id)}
                 keyboardShouldPersistTaps="handled"
                 contentContainerStyle={{ paddingBottom: 40 }}
                 ListEmptyComponent={
-                  <Text style={{ textAlign: 'center', marginTop: 20, color: theme.textMuted }}>No items found.</Text>
+                  <Text style={{ textAlign: 'center', marginTop: 20, color: theme.textMuted }}>
+                    {noCacheOffline ? 'No local inventory — type item name manually.' : 'No items found.'}
+                  </Text>
                 }
                 renderItem={({ item }) => (
-                  <TouchableOpacity 
+                  <TouchableOpacity
                     style={{ paddingVertical: 16, borderBottomWidth: 1, borderBottomColor: theme.border, flexDirection: 'row', justifyContent: 'space-between' }}
                     onPress={() => handleSelectItem(item)}
                   >
                     <View>
                       <Text style={{ fontSize: 16, fontWeight: '600', color: theme.text }}>{item.item_name}</Text>
-                      <Text style={{ fontSize: 12, color: theme.textMuted }}>{item.quantity} {item.base_unit || 'Pieces'} in stock</Text>
+                      <Text style={{ fontSize: 12, color: theme.textMuted }}>{item.quantity} {item.base_unit || 'Pieces'} in stock{item.id < 0 ? ' · pending' : ''}</Text>
                     </View>
                     <Text style={{ fontSize: 16, fontWeight: 'bold', color: theme.primary }}>₦{Number(item.selling_price).toLocaleString()}</Text>
                   </TouchableOpacity>
