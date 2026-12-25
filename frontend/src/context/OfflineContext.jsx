@@ -1,4 +1,7 @@
 // frontend/src/context/OfflineContext.jsx
+// v1.2.0 — Sale void/reversal: pendingVoidRequests queue
+//          (addVoidRequestToQueue, counted in aggregate queue,
+//          cancelable via cancelPendingRecords).
 // v1.1.0 — cancelPendingRecords({ table: [ids] }): cancels PENDING
 //          queue records (synced=0 only, enforced in localDB) and
 //          refreshes queue. For delete item + pending sales flow.
@@ -40,6 +43,7 @@ const PENDING_TABLES = [
   'offlineCustomers',
   'pendingExpenses',
   'pendingDebtorPayments',
+  'pendingVoidRequests',
 ];
 
 const getInitialOnline = () =>
@@ -127,6 +131,14 @@ export const OfflineProvider = ({ children }) => {
 
   const addDebtorPaymentToQueue = useCallback(async (data, meta = {}) => {
     const record = await addLocalRecord('pendingDebtorPayments', data, meta);
+    await refreshQueue();
+    return record;
+  }, [refreshQueue]);
+
+  // Offline void request: { saleId, reason } (+ clientId generated in
+  // localDB if absent, used server-side for idempotent replay).
+  const addVoidRequestToQueue = useCallback(async (data, meta = {}) => {
+    const record = await addLocalRecord('pendingVoidRequests', data, meta);
     await refreshQueue();
     return record;
   }, [refreshQueue]);
@@ -252,6 +264,7 @@ export const OfflineProvider = ({ children }) => {
       addCustomerToQueue,
       addExpenseToQueue,
       addDebtorPaymentToQueue,
+      addVoidRequestToQueue,
       cancelPendingRecords,
       syncQueue,
       refreshQueue,

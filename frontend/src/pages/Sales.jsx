@@ -1,16 +1,23 @@
 // frontend/src/pages/Sales.jsx
-// v2.0.5 — pending sale detail: queue _displayItems with costPrice,
+// v2.1.0 - Sale void/reversal UI: VOIDED/REVERSED badges, muted rows,
+//          void button (staff request / owner direct via
+//          VoidRequestModal), owner Void Approvals entry with pending
+//          count, queued void-request indicator, lifecycle fields in
+//          local upsertSaleReplica whitelist.
+// v2.0.6 - offline sale detail: deleted badge derived from inventory
+//          replica absence (tombstone), no server flag needed.
+// v2.0.5 - pending sale detail: queue _displayItems with costPrice,
 //          sellingPrice, soldUnit, unitMultiplier (display only,
 //          _-prefixed so stripped on sync). Fixes pending detail
 //          showing unit cost 0 / inflated profit.
-// v2.0.4 — money columns: exact 2 decimals, tabular-nums, nowrap.
-// v2.0.3 — append-only note via PageHeader note prop (aligned with title).
-// v2.0.2 — saleFormKey remount resets form after completed sale; dueDays sent.
-// v2.0.1 — display totals _-prefixed (stripped on sync); clean queue items;
+// v2.0.4 - money columns: exact 2 decimals, tabular-nums, nowrap.
+// v2.0.3 - append-only note via PageHeader note prop (aligned with title).
+// v2.0.2 - saleFormKey remount resets form after completed sale; dueDays sent.
+// v2.0.1 - display totals _-prefixed (stripped on sync); clean queue items;
 //          optimistic stock decrement; re-read on pending clear; append-only note.
-// v2.0.0 — Phase M6-W: offline-first replica-backed Sales.
+// v2.0.0 - Phase M6-W: offline-first replica-backed Sales.
 //          - Read: replica-first + pendingSales merge.
-//          - Writes: online → POST + upsert; offline → queue + optimistic.
+//          - Writes: online -> POST + upsert; offline -> queue + optimistic.
 //          - Preserves v1.5.2: backend math; sellingPrice null = list price;
 //            PARTIAL < total; clientId idempotency. Sales append-only.
 
@@ -21,13 +28,15 @@ import api from '../services/api';
 import { db } from '../db/localDB';
 import { getSalesHistoryFromReplica, getSaleDetailFromReplica } from '../db/replicaRepository';
 import { pullAllReplicas } from '../db/replicaSync';
-import { Plus, Search, X } from 'lucide-react';
+import { Plus, Search, X, Ban, ClipboardCheck } from 'lucide-react';
 import PageHeader from '../components/common/PageHeader';
 import Pagination from '../components/common/Pagination';
 import RecordSaleModal from '../components/Sales/RecordSaleModal';
 import SaleDetailModal from '../components/Sales/SaleDetailModal';
 import ConfirmModal from '../components/Sales/ConfirmModal';
 import PartialPaymentModal from '../components/Sales/PartialPaymentModal';
+import VoidRequestModal from '../components/Sales/VoidRequestModal';
+import VoidApprovalsModal from '../components/Sales/VoidApprovalsModal';
 
 const DEFAULT_LIMIT = 10;
 
@@ -69,6 +78,13 @@ const upsertSaleReplica = async (sale) => {
     base_qty: Number(sale.base_qty) || 0,
     sold_unit: sale.sold_unit ?? 'Piece',
     unit_multiplier: Number(sale.unit_multiplier) || 1,
+    lifecycle_status: sale.lifecycle_status ?? 'ACTIVE',
+    void_reason: sale.void_reason ?? null,
+    voided_at: sale.voided_at ?? null,
+    voided_by: sale.voided_by ?? null,
+    reversed_at: sale.reversed_at ?? null,
+    reversed_by: sale.reversed_by ?? null,
+    reversal_payment_id: sale.reversal_payment_id ?? null,
     updated_at: sale.updated_at ?? new Date().toISOString(),
   });
 };
@@ -102,6 +118,8 @@ const decrementReplicaStock = async (confirmItems) => {
 const Sales = () => {
   const { user } = useAuth();
   const { isOnline, queue, syncQueue, addSaleToQueue } = useOffline();
+  const isOwner = user?.role === 'OWNER';
+  const canRequestVoid = ['OWNER', 'ADMIN', 'MANAGER', 'CASHIER'].includes(user?.role);
 
   const [searchQuery, setSearchQuery] = useState('');
   const [page, setPage] = useState(1);
@@ -113,6 +131,10 @@ const Sales = () => {
   const [showDetailModal, setShowDetailModal] = useState(false);
   const [showConfirmModal, setShowConfirmModal] = useState(false);
   const [showPartialModal, setShowPartialModal] = useState(false);
+  const [showVoidModal, setShowVoidModal] = useState(false);
+  const [voidTarget, setVoidTarget] = useState(null);
+  const [showApprovalsModal, setShowApprovalsModal] = useState(false);
+  const [pendingVoidCount, setPendingVoidCount] = useState(0);
   const [selectedSale, setSelectedSale] = useState(null);
   const [isLoadingDetail, setIsLoadingDetail] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
@@ -162,6 +184,17 @@ const Sales = () => {
     return () => { alive = false; };
   }, [readReplica]);
 
+  // Owner-only pending void count for the approvals entry badge.
+  const fetchPendingVoidCount = useCallback(async () => {
+    if (!isOwner || !isOnlineRef.current) return;
+    try {
+      const res = await api.get('/sales/void-requests/pending');
+      setPendingVoidCount(res.data?.data?.count ?? res.data?.data?.requests?.length ?? 0);
+    } catch { /* badge only, approvals modal surfaces real errors */ }
+  }, [isOwner]);
+
+  useEffect(() => { fetchPendingVoidCount(); }, [fetchPendingVoidCount, isOnline]);
+
   const pendingSales = useMemo(
     () => (queue || []).filter(q => q._table === 'pendingSales').map(q => {
       const d = q.data || q;
@@ -182,6 +215,14 @@ const Sales = () => {
         item_name: (d.items || []).map(i => i.name).join(', '),
       };
     }),
+    [queue]
+  );
+
+  // Sale ids with a queued (offline) void request.
+  const queuedVoidSaleIds = useMemo(
+    () => new Set((queue || [])
+      .filter(q => q._table === 'pendingVoidRequests')
+      .map(q => String(q.saleId ?? q.data?.saleId ?? ''))),
     [queue]
   );
 
@@ -238,7 +279,18 @@ const Sales = () => {
         } catch { /* fall through to replica */ }
       }
       const cached = await getSaleDetailFromReplica(sale.id);
-      if (cached) setSelectedSale(cached);
+      if (cached) {
+        // v2.0.6 - offline deleted badge: item absent from inventory
+        // replica (tombstone applied) = deleted. Survives replica pull.
+        const items = Array.isArray(cached.items) ? cached.items : [];
+        const enriched = await Promise.all(items.map(async (it) => {
+          const ref = it.inventoryId ?? it.inventory_id ?? null;
+          if (ref == null || String(ref).startsWith('local_')) return it;
+          const row = await db.inventory.get(Number(ref) || ref) || await db.inventory.get(ref);
+          return row ? it : { ...it, inventoryDeleted: true };
+        }));
+        setSelectedSale({ ...cached, items: enriched });
+      }
       else { setError('Failed to load sale details'); setShowDetailModal(false); }
     } finally {
       setIsLoadingDetail(false);
@@ -278,7 +330,7 @@ const Sales = () => {
       if (isOnlineRef.current && !hasTempItem) {
         try {
           const response = await api.post('/sales', saleData);
-          const saved = response.data?.data;
+          const saved = response.data?.data?.sale || response.data?.data;
           if (saved?.id != null) await upsertSaleReplica(saved);
           setSuccess(`✅ Sale recorded successfully! Payment: ${saleData.paymentStatus}`);
           setShowConfirmModal(false);
@@ -312,7 +364,7 @@ const Sales = () => {
         })),
       });
       if (!saleData.skipInventory) await decrementReplicaStock(data.items);
-      setSuccess('Saved offline — will sync when online.');
+      setSuccess('Saved offline - will sync when online.');
       setShowConfirmModal(false);
       setShowPartialModal(false);
       setConfirmData(null);
@@ -345,19 +397,32 @@ const Sales = () => {
       <PageHeader
         title="Sales"
         subtitle="Track sales, revenue and profit"
-        note="Sales are final and cannot be edited or deleted."
+        note="Sales cannot be edited or deleted. Void or reversal needs owner approval."
         actions={
-          <button onClick={() => { setShowModal(true); setError(''); setSuccess(''); }}
-            className="flex items-center space-x-2 px-4 py-2 bg-primary-600 hover:bg-primary-700 text-white rounded-lg transition">
-            <Plus className="w-5 h-5" /><span>Record Sale</span>
-          </button>
+          <div className="flex items-center space-x-2">
+            {isOwner && (
+              <button onClick={() => setShowApprovalsModal(true)}
+                className="relative flex items-center space-x-2 px-4 py-2 bg-white dark:bg-slate-800 border border-gray-300 dark:border-slate-600 hover:bg-gray-50 dark:hover:bg-slate-700 text-gray-700 dark:text-gray-200 rounded-lg transition">
+                <ClipboardCheck className="w-5 h-5" /><span>Void Approvals</span>
+                {pendingVoidCount > 0 && (
+                  <span className="absolute -top-2 -right-2 min-w-[20px] h-5 px-1 rounded-full bg-red-600 text-white text-xs font-bold flex items-center justify-center">
+                    {pendingVoidCount}
+                  </span>
+                )}
+              </button>
+            )}
+            <button onClick={() => { setShowModal(true); setError(''); setSuccess(''); }}
+              className="flex items-center space-x-2 px-4 py-2 bg-primary-600 hover:bg-primary-700 text-white rounded-lg transition">
+              <Plus className="w-5 h-5" /><span>Record Sale</span>
+            </button>
+          </div>
         }
       />
 
       {(!isOnline || pendingCount > 0) && (
         <div className="bg-amber-50 dark:bg-amber-900/20 border border-amber-200 dark:border-amber-800 text-amber-800 dark:text-amber-300 px-4 py-3 rounded-lg flex items-center justify-between">
           <span>
-            {!isOnline ? 'Offline — showing saved sales.' : 'Pending sales waiting to sync.'}
+            {!isOnline ? 'Offline - showing saved sales.' : 'Pending sales waiting to sync.'}
             {pendingCount > 0 && ` (${pendingCount} pending)`}
           </span>
           {isOnline && pendingCount > 0 && (
@@ -413,8 +478,12 @@ const Sales = () => {
                 const statusColor = status === 'PAID' ? 'bg-green-100 text-green-700 dark:bg-green-900/30 dark:text-green-400' :
                   status === 'PARTIAL' ? 'bg-yellow-100 text-yellow-700 dark:bg-yellow-900/30 dark:text-yellow-400' :
                   'bg-red-100 text-red-700 dark:text-red-400';
+                const lifecycle = sale.lifecycle_status || 'ACTIVE';
+                const isVoided = lifecycle === 'VOIDED';
+                const isReversed = lifecycle === 'REVERSED';
+                const voidQueued = queuedVoidSaleIds.has(String(sale.id));
                 return (
-                  <tr key={sale.id} className="hover:bg-gray-50 dark:hover:bg-slate-700/50 transition">
+                  <tr key={sale.id} className={`hover:bg-gray-50 dark:hover:bg-slate-700/50 transition ${(isVoided || isReversed) ? 'opacity-60' : ''}`}>
                     <td className="px-4 py-3 text-sm font-medium text-gray-900 dark:text-white">
                       {sale._pending ? <span className="text-amber-600 dark:text-amber-400">pending</span> : `#${sale.invoice_no || sale.invoiceNo || String(sale.id)?.slice(0, 8) || 'N/A'}`}
                     </td>
@@ -422,7 +491,7 @@ const Sales = () => {
                     <td className="px-4 py-3 text-sm text-gray-600 dark:text-gray-300">
                       {sale.sale_date || sale.date ? new Date(sale.sale_date || sale.date).toLocaleDateString() : 'N/A'}
                     </td>
-                    <td className="px-4 py-3 text-sm font-medium text-right text-gray-900 dark:text-white tabular-nums whitespace-nowrap">
+                    <td className={`px-4 py-3 text-sm font-medium text-right text-gray-900 dark:text-white tabular-nums whitespace-nowrap ${(isVoided || isReversed) ? 'line-through' : ''}`}>
                       {formatMoney(sale.total_price || sale._displayTotal || 0)}
                     </td>
                     <td className="px-4 py-3 text-sm font-medium text-right tabular-nums whitespace-nowrap">
@@ -430,9 +499,23 @@ const Sales = () => {
                         {formatMoney(sale.gross_profit || 0)}
                       </span>
                     </td>
-                    <td className="px-4 py-3 text-sm"><span className={`px-2 py-1 rounded-full text-xs font-medium ${statusColor}`}>{status}</span></td>
-                    <td className="px-4 py-3 text-right">
-                      <button onClick={() => fetchSaleDetail(sale)} className="p-1 text-gray-400 hover:text-primary-600 dark:hover:text-gold-400 transition">👁️</button>
+                    <td className="px-4 py-3 text-sm">
+                      <div className="flex flex-wrap gap-1">
+                        <span className={`px-2 py-1 rounded-full text-xs font-medium ${statusColor}`}>{status}</span>
+                        {isVoided && <span className="px-2 py-1 rounded-full text-xs font-bold bg-red-600 text-white">VOIDED</span>}
+                        {isReversed && <span className="px-2 py-1 rounded-full text-xs font-bold bg-purple-600 text-white">REVERSED</span>}
+                        {voidQueued && <span className="px-2 py-1 rounded-full text-xs font-medium bg-amber-100 text-amber-700 dark:bg-amber-900/30 dark:text-amber-400">VOID QUEUED</span>}
+                      </div>
+                    </td>
+                    <td className="px-4 py-3 text-right whitespace-nowrap">
+                      <button onClick={() => fetchSaleDetail(sale)} title="View sale" className="p-1 text-gray-400 hover:text-primary-600 dark:hover:text-gold-400 transition">👁️</button>
+                      {canRequestVoid && !sale._pending && lifecycle === 'ACTIVE' && !voidQueued && (
+                        <button onClick={() => { setVoidTarget(sale); setShowVoidModal(true); }}
+                          title={isOwner ? 'Void / reverse sale' : 'Request void'}
+                          className="p-1 text-gray-400 hover:text-red-600 transition">
+                          <Ban className="w-4 h-4 inline" />
+                        </button>
+                      )}
                     </td>
                   </tr>
                 );
@@ -452,6 +535,20 @@ const Sales = () => {
         setError={setError} />
       <SaleDetailModal isOpen={showDetailModal} sale={selectedSale} isLoading={isLoadingDetail}
         onClose={() => { setShowDetailModal(false); setSelectedSale(null); }} />
+      <VoidRequestModal isOpen={showVoidModal} sale={voidTarget} isOwner={isOwner} isOnline={isOnline}
+        onClose={() => { setShowVoidModal(false); setVoidTarget(null); }}
+        onDone={async (message) => {
+          setShowVoidModal(false); setVoidTarget(null);
+          setSuccess(message);
+          await refresh();
+          fetchPendingVoidCount();
+        }} />
+      {isOwner && (
+        <VoidApprovalsModal isOpen={showApprovalsModal}
+          onClose={() => { setShowApprovalsModal(false); fetchPendingVoidCount(); }}
+          onDone={async (message) => { setSuccess(message); await refresh(); }}
+          onCountChange={setPendingVoidCount} />
+      )}
       <ConfirmModal isOpen={showConfirmModal} data={confirmData} totalRevenue={totalRevenue}
         onConfirm={handleConfirmSale}
         onCancel={() => { if (isSubmitting) return; setShowConfirmModal(false); setConfirmData(null); setShowModal(true); }}

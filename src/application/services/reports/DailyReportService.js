@@ -1,4 +1,9 @@
 // src/application/services/reports/DailyReportService.js
+// v2.5.0 — Sale void/reversal aware (migration 045): reversal clones
+//          (is_reversal, negative amounts) net in top customers/products,
+//          salesCount is net (+1 sale, -1 reversal), key transactions
+//          label reversals SALE_REVERSAL. VOIDED sales never reach here
+//          (SaleRepository.findByDateRange is effective).
 // v2.4.0-prod — Adds cashReceivedToday / cashPaidToday.
 //               Revenue and other-income come from RevenueCalculator.
 //               Business-scoped throughout. No silent swallows.
@@ -84,7 +89,7 @@ class DailyReportService {
             }
             map[name].totalRevenue += this._safeNumber(sale.total_price);
             map[name].totalQuantity += this._safeNumber(sale.quantity);
-            map[name].salesCount += 1;
+            map[name].salesCount += sale.is_reversal ? -1 : 1;
         }
 
         return Object.values(map)
@@ -121,7 +126,7 @@ class DailyReportService {
                     const price = this._safeNumber(item.sellingPrice || item.unitPrice || item.unit_price);
                     map[name].quantitySold += qty;
                     map[name].totalRevenue += qty * price;
-                    map[name].salesCount += 1;
+                    map[name].salesCount += sale.is_reversal ? -1 : 1;
                 }
             } else {
                 const name = (sale.item_name || 'Unknown Product').trim();
@@ -135,7 +140,7 @@ class DailyReportService {
                 }
                 map[name].quantitySold += this._safeNumber(sale.quantity);
                 map[name].totalRevenue += this._safeNumber(sale.total_price);
-                map[name].salesCount += 1;
+                map[name].salesCount += sale.is_reversal ? -1 : 1;
             }
         }
 
@@ -285,8 +290,10 @@ class DailyReportService {
 
         const keyTransactions = [
             ...todaySales.map(s => ({
-                type: 'SALE',
-                description: s.item_name || 'Sale',
+                type: s.is_reversal ? 'SALE_REVERSAL' : 'SALE',
+                description: s.is_reversal
+                    ? `Reversal: ${s.item_name || 'Sale'}`
+                    : s.item_name || 'Sale',
                 amount: this._safeNumber(s.total_price),
                 date: s.sale_date || dateStr,
             })),
@@ -323,7 +330,9 @@ class DailyReportService {
             previousDate: prevDateStr,
             today: {
                 revenue: todayCombinedRevenue,
-                salesCount: todaySales.length,
+                salesCount: todaySales.reduce(
+                    (n, s) => n + (s.is_reversal ? -1 : 1), 0
+                ),
                 cogs: todayCogs.totalCogs || 0,
                 grossProfit: todayProfit.grossProfit || 0,
                 grossMargin: todayProfit.grossMargin || 0,

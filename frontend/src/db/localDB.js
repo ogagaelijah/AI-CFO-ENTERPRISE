@@ -1,4 +1,13 @@
 // frontend/src/db/localDB.js
+// v3.0.0 — Sale void/reversal (migration 045):
+//          - db.version(3): salesHistory gains lifecycle_status index
+//            (VOIDED/REVERSED filtering); new pendingVoidRequests queue
+//            (offline void requests, synced on reconnect).
+//          - addLocalRecord branch for pendingVoidRequests
+//            ({ saleId, clientId, payload }).
+//          v1/v2 schemas untouched; Dexie upgrades automatically,
+//          existing data kept. Non-indexed lifecycle fields
+//          (void_reason, voided_at, reversed_at, ...) store as-is.
 // v2.1.0 — removePendingRecords(table, ids): cancels PENDING (synced=0)
 //          queue records only. Used by delete-item-with-pending-sales:
 //          cancel item + its pending sales before they ever sync.
@@ -40,6 +49,13 @@ db.version(2).stores({
   syncMeta: 'table_name',
   pendingInventory: 'id, synced, createdAt, op, localId',
   pendingDebtorPayments: 'id, synced, createdAt, debtorId',
+});
+
+// v3 schema — sale void/reversal. Only changed/new tables declared;
+// all other v2 tables carry over unchanged.
+db.version(3).stores({
+  salesHistory: 'id, client_id, updated_at, sale_date, lifecycle_status',
+  pendingVoidRequests: 'id, synced, createdAt, saleId',
 });
 
 /**
@@ -92,6 +108,7 @@ export const migrateLegacyQueue = async () => {
  *   addLocalRecord('pendingSales', saleData)
  *   addLocalRecord('pendingInventory', data, { op, localId, serverId })
  *   addLocalRecord('pendingDebtorPayments', data, { debtorId, clientId })
+ *   addLocalRecord('pendingVoidRequests', data, { saleId, clientId })
  */
 export const addLocalRecord = async (tableName, data, meta = {}) => {
   try {
@@ -111,6 +128,13 @@ export const addLocalRecord = async (tableName, data, meta = {}) => {
         ...record,
         debtorId: meta.debtorId || data.debtorId || null,
         clientId: meta.clientId || data.clientId || data.client_id || null,
+        payload: data,
+      };
+    } else if (tableName === 'pendingVoidRequests') {
+      toStore = {
+        ...record,
+        saleId: meta.saleId || data.saleId || data.sale_id || null,
+        clientId: meta.clientId || data.clientId || data.client_id || record.id,
         payload: data,
       };
     } else if (tableName === 'offlineCustomers') {

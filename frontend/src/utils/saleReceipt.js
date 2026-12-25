@@ -1,5 +1,7 @@
-
 // frontend/src/utils/saleReceipt.js
+// v1.8.0 — Sale void/reversal: VOIDED/REVERSED banner + status pill
+//          in print receipt; stamp, status line and filename suffix
+//          in PDF. A voided/reversed receipt can never pass as live.
 // v1.7.0-prod — Lazy-loads jsPDF only when a PDF receipt is requested.
 //               Preserves browser printing and existing receipt logic.
 
@@ -23,6 +25,17 @@ const statusLabel = (status) => {
     case 'UNPAID': return 'Unpaid';
     default: return status || '—';
   }
+};
+
+// Lifecycle stamp info, null for ACTIVE sales.
+const lifecycleInfo = (sale) => {
+  const lifecycle = sale?.lifecycle_status || 'ACTIVE';
+  if (lifecycle !== 'VOIDED' && lifecycle !== 'REVERSED') return null;
+  return {
+    lifecycle,
+    at: lifecycle === 'VOIDED' ? sale.voided_at : sale.reversed_at,
+    reason: sale.void_reason || '',
+  };
 };
 
 const resolveLineItems = (sale) => {
@@ -74,7 +87,7 @@ const computeTotals = (sale, items) => {
   return { total, paid, balance };
 };
 
-// ── Browser print ───────────────────────────────────────────────────
+// ── Browser print ────────────────────────────────────────────────────
 export const printSaleReceipt = (sale, options = {}) => {
   if (!sale) return;
 
@@ -85,13 +98,14 @@ export const printSaleReceipt = (sale, options = {}) => {
 
   const items = resolveLineItems(sale);
   const totals = computeTotals(sale, items);
+  const stamp = lifecycleInfo(sale);
 
   const html = `
     <!DOCTYPE html>
     <html>
       <head>
         <meta charset="utf-8" />
-        <title>Receipt ${sale.invoice_no || sale.id}</title>
+        <title>Receipt ${sale.invoice_no || sale.id}${stamp ? ` (${stamp.lifecycle})` : ''}</title>
         <style>
           * { box-sizing: border-box; margin: 0; padding: 0; }
           html, body { height: 100%; }
@@ -125,6 +139,11 @@ export const printSaleReceipt = (sale, options = {}) => {
           .biz-name { font-size: 22px; font-weight: 800; margin-bottom: 6px; color: #000; letter-spacing: 0.3px; }
           .biz-meta { font-size: 12px; color: #555; line-height: 1.5; }
           h1 { font-size: 15px; font-weight: 600; text-align: center; margin: 18px 0 22px; letter-spacing: 1.5px; text-transform: uppercase; color: #333; }
+          .lifecycle-banner { text-align: center; border: 2px solid; border-radius: 8px; padding: 10px; margin-bottom: 20px; }
+          .lifecycle-banner.VOIDED { border-color: #b91c1c; color: #b91c1c; background: #fef2f2; }
+          .lifecycle-banner.REVERSED { border-color: #7e22ce; color: #7e22ce; background: #faf5ff; }
+          .lifecycle-banner .stamp { font-size: 20px; font-weight: 800; letter-spacing: 3px; }
+          .lifecycle-banner .detail { font-size: 12px; margin-top: 4px; }
           .meta-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 6px 24px; margin-bottom: 20px; font-size: 13px; }
           .meta-grid .label { color: #666; }
           .meta-grid .value { font-weight: 500; }
@@ -138,6 +157,8 @@ export const printSaleReceipt = (sale, options = {}) => {
           .status.PAID    { background: #d1fae5; color: #065f46; }
           .status.PARTIAL { background: #fef3c7; color: #92400e; }
           .status.UNPAID  { background: #fee2e2; color: #991b1b; }
+          .status.VOIDED  { background: #b91c1c; color: #fff; }
+          .status.REVERSED { background: #7e22ce; color: #fff; }
           .notes { margin-top: 16px; padding-top: 12px; border-top: 1px solid #e5e7eb; font-size: 12px; color: #555; }
           .closing { margin-top: 32px; text-align: center; font-size: 12px; font-style: italic; color: #444; letter-spacing: 0.2px; }
           footer { margin-top: 36px; padding-top: 14px; border-top: 1px solid #e5e7eb; text-align: center; font-size: 10px; color: #9ca3af; letter-spacing: 0.3px; }
@@ -147,7 +168,7 @@ export const printSaleReceipt = (sale, options = {}) => {
         </style>
       </head>
       <body>
-        <div class="watermark">${BRAND.name}</div>
+        <div class="watermark">${stamp ? stamp.lifecycle : BRAND.name}</div>
         <div class="content">
           <header>
             <div class="biz-name">${escapeHtml(businessName)}</div>
@@ -156,11 +177,17 @@ export const printSaleReceipt = (sale, options = {}) => {
 
           <h1>Receipt / Invoice</h1>
 
+          ${stamp ? `
+          <div class="lifecycle-banner ${stamp.lifecycle}">
+            <div class="stamp">${stamp.lifecycle}</div>
+            <div class="detail">${formatDate(stamp.at)}${stamp.reason ? ` — ${escapeHtml(stamp.reason)}` : ''}</div>
+          </div>` : ''}
+
           <div class="meta-grid">
             <div><span class="label">Invoice #:</span> <span class="value">${escapeHtml(sale.invoice_no || `#${sale.id}`)}</span></div>
             <div><span class="label">Date:</span> <span class="value">${formatDate(sale.sale_date)}</span></div>
             <div><span class="label">Customer:</span> <span class="value">${escapeHtml(sale.customer_name || 'Walk-in')}</span></div>
-            <div><span class="label">Status:</span> <span class="status ${escapeHtml(sale.payment_status || 'UNPAID')}">${statusLabel(sale.payment_status)}</span></div>
+            <div><span class="label">Status:</span> <span class="status ${escapeHtml(sale.payment_status || 'UNPAID')}">${statusLabel(sale.payment_status)}</span>${stamp ? ` <span class="status ${stamp.lifecycle}">${stamp.lifecycle}</span>` : ''}</div>
           </div>
 
           <table>
@@ -191,7 +218,7 @@ export const printSaleReceipt = (sale, options = {}) => {
                 <td colspan="3" class="right">Amount Paid:</td>
                 <td class="right">${currency}${totals.paid.toLocaleString()}</td>
               </tr>
-              ${totals.balance > 0 ? `
+              ${totals.balance > 0 && !stamp ? `
                 <tr>
                   <td colspan="3" class="right">Balance Due:</td>
                   <td class="right" style="color:#b91c1c;">${currency}${totals.balance.toLocaleString()}</td>
@@ -202,7 +229,7 @@ export const printSaleReceipt = (sale, options = {}) => {
 
           ${sale.notes ? `<div class="notes"><strong>Notes:</strong> ${escapeHtml(sale.notes)}</div>` : ''}
 
-          <p class="closing">Thank you for your business. We look forward to serving you again.</p>
+          ${stamp ? '' : '<p class="closing">Thank you for your business. We look forward to serving you again.</p>'}
 
           <footer>
             <div class="brand-line">POWERED BY ${BRAND.shortName}</div>
@@ -241,7 +268,7 @@ export const printSaleReceipt = (sale, options = {}) => {
   };
 };
 
-// ── PDF download ────────────────────────────────────────────────────
+// ── PDF download ─────────────────────────────────────────────────────
 export const downloadSaleReceiptPDF = async (sale, options = {}) => {
   if (!sale) return;
 
@@ -258,6 +285,7 @@ export const downloadSaleReceiptPDF = async (sale, options = {}) => {
 
     const items = resolveLineItems(sale);
     const totals = computeTotals(sale, items);
+    const stamp = lifecycleInfo(sale);
 
     const money = (n) => `NGN ${Number(n || 0).toLocaleString()}`;
 
@@ -280,7 +308,7 @@ export const downloadSaleReceiptPDF = async (sale, options = {}) => {
       }
       doc.setFontSize(60);
       doc.setFont('helvetica', 'bold');
-      doc.text(BRAND.name, pageWidth / 2, pageHeight / 2, { align: 'center', angle: 30 });
+      doc.text(stamp ? stamp.lifecycle : BRAND.name, pageWidth / 2, pageHeight / 2, { align: 'center', angle: 30 });
       doc.restoreGraphicsState?.();
       doc.setTextColor(0);
     };
@@ -310,6 +338,26 @@ export const downloadSaleReceiptPDF = async (sale, options = {}) => {
     doc.text('RECEIPT / INVOICE', pageWidth / 2, y + 4, { align: 'center' });
     y += 16;
 
+    if (stamp) {
+      const [r, g, b] = stamp.lifecycle === 'VOIDED' ? [185, 28, 28] : [126, 34, 206];
+      doc.setDrawColor(r, g, b);
+      doc.setLineWidth(0.6);
+      doc.roundedRect(15, y - 6, pageWidth - 30, stamp.reason ? 16 : 11, 2, 2);
+      doc.setTextColor(r, g, b);
+      doc.setFontSize(16);
+      doc.setFont('helvetica', 'bold');
+      doc.text(stamp.lifecycle, pageWidth / 2, y + 1, { align: 'center' });
+      doc.setFontSize(9);
+      doc.setFont('helvetica', 'normal');
+      doc.text(
+        `${formatDate(stamp.at)}${stamp.reason ? ` - ${stamp.reason}` : ''}`,
+        pageWidth / 2, y + (stamp.reason ? 6.5 : 5.5),
+        { align: 'center', maxWidth: pageWidth - 36 }
+      );
+      doc.setTextColor(0);
+      y += stamp.reason ? 16 : 11;
+    }
+
     doc.setFontSize(10);
     doc.setFont('helvetica', 'normal');
     doc.setTextColor(0);
@@ -321,7 +369,10 @@ export const downloadSaleReceiptPDF = async (sale, options = {}) => {
     y += 6;
 
     doc.text(`Customer: ${sale.customer_name || 'Walk-in'}`, leftX, y);
-    doc.text(`Status: ${statusLabel(sale.payment_status)}`, rightX, y, { align: 'right' });
+    doc.text(
+      `Status: ${statusLabel(sale.payment_status)}${stamp ? ` (${stamp.lifecycle})` : ''}`,
+      rightX, y, { align: 'right' }
+    );
     y += 10;
 
     const colX = {
@@ -381,7 +432,7 @@ export const downloadSaleReceiptPDF = async (sale, options = {}) => {
     doc.text(money(totals.paid), colX.total, y, { align: 'right' });
     y += 6;
 
-    if (totals.balance > 0) {
+    if (totals.balance > 0 && !stamp) {
       doc.setTextColor(185, 28, 28);
       doc.setFont('helvetica', 'bold');
       doc.text('Balance Due:', colX.price, y, { align: 'right' });
@@ -399,16 +450,18 @@ export const downloadSaleReceiptPDF = async (sale, options = {}) => {
       doc.setTextColor(0);
     }
 
-    y += 14;
-    doc.setFont('helvetica', 'italic');
-    doc.setFontSize(10);
-    doc.setTextColor(80);
-    doc.text(
-      'Thank you for your business. We look forward to serving you again.',
-      pageWidth / 2,
-      y,
-      { align: 'center', maxWidth: rightX - leftX }
-    );
+    if (!stamp) {
+      y += 14;
+      doc.setFont('helvetica', 'italic');
+      doc.setFontSize(10);
+      doc.setTextColor(80);
+      doc.text(
+        'Thank you for your business. We look forward to serving you again.',
+        pageWidth / 2,
+        y,
+        { align: 'center', maxWidth: rightX - leftX }
+      );
+    }
 
     doc.setFont('helvetica', 'normal');
     doc.setFontSize(8);
@@ -423,7 +476,7 @@ export const downloadSaleReceiptPDF = async (sale, options = {}) => {
       drawWatermark();
     }
 
-    const filename = `receipt-${(sale.invoice_no || sale.id || 'sale').toString().replace(/[^\w-]/g, '_')}.pdf`;
+    const filename = `receipt-${(sale.invoice_no || sale.id || 'sale').toString().replace(/[^\w-]/g, '_')}${stamp ? `-${stamp.lifecycle}` : ''}.pdf`;
     doc.save(filename);
   } catch (err) {
     console.error('Sale receipt PDF generation failed:', err);
@@ -431,7 +484,7 @@ export const downloadSaleReceiptPDF = async (sale, options = {}) => {
   }
 };
 
-// ── helpers ────────────────────────────────────────────────────────
+// ── helpers ──────────────────────────────────────────────────────────
 function escapeHtml(str) {
   if (str === null || str === undefined) return '';
   return String(str)

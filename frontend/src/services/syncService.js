@@ -1,4 +1,10 @@
 // frontend/src/services/syncService.js
+// v2.1.0 — Sale void/reversal: pendingVoidRequests phase after
+//          pendingSales (sale must exist server-side before a void
+//          request can reference it). syncVoidRequestRecord posts
+//          /sales/:saleId/void-request { reason, clientId } — clientId
+//          makes replay idempotent, 409 duplicate marks synced.
+//          404 (sale gone) / 403 (role) are terminal failed, no retry.
 // v2.0.1 — Phase M6-W: full web sync engine. Mirrors mobile syncService v2.1.8.
 //          - Phase order (M7.1): offlineCustomers → pendingInventory (non-delete)
 //            → pendingSales → pendingDebtorPayments → pendingExpenses
@@ -34,6 +40,7 @@ const PHASES = [
   'offlineCustomers',
   'pendingInventory_non_delete',
   'pendingSales',
+  'pendingVoidRequests',
   'pendingDebtorPayments',
   'pendingExpenses',
   'pendingInventory_delete_only',
@@ -71,7 +78,7 @@ function parseJsonArray(value) {
   } catch { return []; }
 }
 
-// ───────────────────────────── Replica upserts ─────────────────────────────
+// ─────────────────────────── Replica upserts ───────────────────────────
 async function upsertInventoryReplica(item) {
   if (!item || item.id == null) return;
   if (item.deleted_at) {
@@ -110,7 +117,7 @@ async function deleteInventoryReplica(serverId) {
   await db.inventory.delete(String(serverId));
 }
 
-// ───────────────────────────── rewriteLocalId ─────────────────────────────
+// ─────────────────────────── rewriteLocalId ───────────────────────────
 export async function rewriteLocalId(localId, serverId) {
   if (!localId || serverId == null) return;
   const localStr = String(localId);
@@ -188,7 +195,7 @@ export async function rewriteLocalId(localId, serverId) {
   }
 }
 
-// ───────────────────────────── getPendingSaleBaseQty ─────────────────────────────
+// ─────────────────────────── getPendingSaleBaseQty ───────────────────────────
 export async function getPendingSaleBaseQty(serverId, localId) {
   try {
     const localStr = localId ? String(localId) : null;
@@ -237,7 +244,7 @@ export async function getPendingSaleBaseQty(serverId, localId) {
   }
 }
 
-// ───────────────────────────── syncInventoryRecord ─────────────────────────────
+// ─────────────────────────── syncInventoryRecord ───────────────────────────
 export async function syncInventoryRecord(record) {
   const op = getInventoryOp(record);
   const payload = stripLocalFields(record);
@@ -335,7 +342,7 @@ export async function syncInventoryRecord(record) {
   throw new Error(`Unknown inventory op: ${op}`);
 }
 
-// ───────────────────────────── syncDebtorPaymentRecord ─────────────────────────────
+// ─────────────────────────── syncDebtorPaymentRecord ───────────────────────────
 async function syncDebtorPaymentRecord(record) {
   const data = record?.data && typeof record.data === 'object' ? record.data : record;
   const debtorId = record.debtorId ?? data.debtorId ?? data.debtor_id ?? null;
@@ -360,7 +367,18 @@ async function syncDebtorPaymentRecord(record) {
   return response;
 }
 
-// ───────────────────────────── Main: syncPendingData ─────────────────────────────
+// ─────────────────────────── syncVoidRequestRecord ───────────────────────────
+async function syncVoidRequestRecord(record) {
+  const data = record?.data && typeof record.data === 'object' ? record.data : record;
+  const saleId = record.saleId ?? data.saleId ?? data.sale_id ?? null;
+  if (saleId == null) throw new Error('Void request needs saleId — queue record corrupt');
+  const reason = String(data.reason || '').trim();
+  if (!reason) throw new Error('Void request needs a reason');
+  const clientId = data.clientId || data.client_id || record.clientId || record.id;
+  return api.post(`/sales/${saleId}/void-request`, { reason, clientId });
+}
+
+// ─────────────────────────── Main: syncPendingData ───────────────────────────
 export const syncPendingData = async () => {
   if (!navigator.onLine) {
     console.log('[Sync] Browser is offline. Skipping sync.');
@@ -401,6 +419,10 @@ export const syncPendingData = async () => {
               await syncDebtorPaymentRecord(record);
               await markAsSynced(tableName, record.id);
               console.log(`[Sync] Synced ${tableName} record: ${record.id}`);
+            } else if (tableName === 'pendingVoidRequests') {
+              await syncVoidRequestRecord(record);
+              await markAsSynced(tableName, record.id);
+              console.log(`[Sync] Synced ${tableName} record: ${record.id}`);
             } else {
               await api.post(endpoint, stripLocalFields(record));
               await markAsSynced(tableName, record.id);
@@ -428,11 +450,17 @@ export const syncPendingData = async () => {
             if (status === 400) {
               console.warn(`[Sync] Validation failed for ${tableName} ${record.id}: ${errorMessage}`);
               await markAsSyncFailed(tableName, record.id, errorMessage);
+            } else if (status === 403 && tableName === 'pendingVoidRequests') {
+              console.warn(`[Sync] ${tableName} ${record.id} 403 — role cannot request void, marking failed.`);
+              await markAsSyncFailed(tableName, record.id, errorMessage);
             } else if (status === 404 && tableName === 'pendingInventory') {
               console.warn(`[Sync] ${tableName} ${record.id} 404 — already gone, marking synced.`);
               await markAsSynced(tableName, record.id);
             } else if (status === 404 && tableName === 'pendingDebtorPayments') {
               console.warn(`[Sync] ${tableName} ${record.id} 404 — debtor gone, marking failed.`);
+              await markAsSyncFailed(tableName, record.id, errorMessage);
+            } else if (status === 404 && tableName === 'pendingVoidRequests') {
+              console.warn(`[Sync] ${tableName} ${record.id} 404 — sale gone, marking failed.`);
               await markAsSyncFailed(tableName, record.id, errorMessage);
             } else if (status === 404 && tableName === 'pendingSales') {
               const msg = /product|inventory|not found/i.test(errorMessage || '')
