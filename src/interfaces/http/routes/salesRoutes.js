@@ -1,25 +1,25 @@
-// src/interfaces/http/routes/salesRoutes.js
-// v3.2.0 — Sale void/reversal endpoints (migrations 045, 046):
+﻿// src/interfaces/http/routes/salesRoutes.js
+// v3.2.0 â€” Sale void/reversal endpoints (migrations 045, 046):
 //          POST /:id/void-request (staff), POST /:id/void (owner direct),
 //          GET /void-requests/pending (owner),
 //          POST /void-requests/:requestId/approve|reject (owner).
 //          GET /:id now attaches void_requests audit history.
-// v3.1.6 — GET /:id enriches sale items with inventoryDeleted flag.
-// v3.1.5 — M6 gate: offline-replica support.
-//          - GET /: ?since= → bypass cache, incremental pull by updated_at (cursor-safe order
+// v3.1.6 â€” GET /:id enriches sale items with inventoryDeleted flag.
+// v3.1.5 â€” M6 gate: offline-replica support.
+//          - GET /: ?since= â†’ bypass cache, incremental pull by updated_at (cursor-safe order
 //                   updated_at ASC, id ASC), returns data { sales, hasMore } + serverTime.
-//                   Without since → existing cached paginated path unchanged.
+//                   Without since â†’ existing cached paginated path unchanged.
 //          - Preserves v3.1.4: classifyError matches UNIQUE constraint / duplicate key.
 //          - Preserves v3.1.3: clientId precedence clientId ?? client_id ?? id; 409 errorCode
 //            split (INSUFFICIENT_STOCK only when message is stock, else DUPLICATE).
 //          - Preserves v3.1.2: classifyError; 400 validation, 409 stock, 403, 404.
 //          - Preserves v3.1.1: soldUnit forwarded; effectiveSoldUnit fallback.
-// v3.1.4 — Only fix: classifyError now matches UNIQUE constraint failures.
-// v3.1.3 — clientId precedence + 409 errorCode accuracy.
-// v3.1.2 — Added classifyError.
-// v3.1.1 — Removes frontend math vars. Forwards soldUnit. effectiveSoldUnit fallback.
-// v3.1.0 — Removes frontend math vars. unitPrice null passes through.
-// v3.0.1 — Success shape, UUID-aware GET /:id, clientId fallback, safe error check.
+// v3.1.4 â€” Only fix: classifyError now matches UNIQUE constraint failures.
+// v3.1.3 â€” clientId precedence + 409 errorCode accuracy.
+// v3.1.2 â€” Added classifyError.
+// v3.1.1 â€” Removes frontend math vars. Forwards soldUnit. effectiveSoldUnit fallback.
+// v3.1.0 â€” Removes frontend math vars. unitPrice null passes through.
+// v3.0.1 â€” Success shape, UUID-aware GET /:id, clientId fallback, safe error check.
 
 const express = require('express');
 const router = express.Router();
@@ -72,7 +72,7 @@ router.use(authMiddleware);
 
 const SALES_CACHE_TTL_MS = 30_000;
 
-// ★ FIXED v3.1.2 + v3.1.4: Classify POST errors so validation → 400, not 500.
+// â˜… FIXED v3.1.2 + v3.1.4: Classify POST errors so validation â†’ 400, not 500.
 // v3.1.4: duplicate branch now also matches UNIQUE constraint / duplicate key,
 // so a race duplicate that the UseCase re-throws becomes 409 DUPLICATE, not 500.
 function classifyError(error) {
@@ -95,7 +95,7 @@ function sendVoidError(res, error, label) {
 }
 
 // =============================================
-// GET /api/sales?page=1&limit=50  (or ?since=… for sync)
+// GET /api/sales?page=1&limit=50  (or ?since=â€¦ for sync)
 // =============================================
 router.get('/', async (req, res) => {
     try {
@@ -104,7 +104,7 @@ router.get('/', async (req, res) => {
             return res.status(400).json({ success: false, message: 'Business context missing' });
         }
 
-        // ★ M6: sync path — since present → bypass cache, incremental pull on updated_at.
+        // â˜… M6: sync path â€” since present â†’ bypass cache, incremental pull on updated_at.
         if (req.query.since) {
             const since = req.query.since;
             const limit = parseInt(req.query.limit) || 500;
@@ -156,7 +156,7 @@ router.get('/', async (req, res) => {
 });
 
 // =============================================
-// POST /api/sales — OWNER / ADMIN / MANAGER / CASHIER
+// POST /api/sales â€” OWNER / ADMIN / MANAGER / CASHIER
 // =============================================
 router.post(
     '/',
@@ -171,7 +171,7 @@ router.post(
                 return res.status(400).json({ success: false, message: 'Business context missing' });
             }
 
-            // ★ FIXED v3.1.3: Accept clientId / client_id / id — explicit clientId FIRST.
+            // â˜… FIXED v3.1.3: Accept clientId / client_id / id â€” explicit clientId FIRST.
             const clientId = req.body.clientId ?? req.body.client_id ?? req.body.id ?? null;
 
             const {
@@ -262,10 +262,10 @@ router.post(
 );
 
 // =============================================
-// VOID / REVERSAL — must precede GET /:id
+// VOID / REVERSAL â€” must precede GET /:id
 // =============================================
 
-// GET /api/sales/void-requests/pending — OWNER
+// GET /api/sales/void-requests/pending â€” OWNER
 router.get('/void-requests/pending', requireRole('OWNER'), async (req, res) => {
     try {
         const requests = await voidSaleUseCase.listPending({
@@ -277,7 +277,7 @@ router.get('/void-requests/pending', requireRole('OWNER'), async (req, res) => {
     }
 });
 
-// POST /api/sales/void-requests/:requestId/approve — OWNER
+// POST /api/sales/void-requests/:requestId/approve â€” OWNER
 router.post(
     '/void-requests/:requestId/approve',
     requireRole('OWNER'),
@@ -302,7 +302,7 @@ router.post(
     }
 );
 
-// POST /api/sales/void-requests/:requestId/reject — OWNER
+// POST /api/sales/void-requests/:requestId/reject â€” OWNER
 router.post(
     '/void-requests/:requestId/reject',
     requireRole('OWNER'),
@@ -323,7 +323,7 @@ router.post(
     }
 );
 
-// POST /api/sales/:id/void-request — staff request, owner reviews
+// POST /api/sales/:id/void-request â€” staff request, owner reviews
 router.post(
     '/:id/void-request',
     requireRole('OWNER', 'ADMIN', 'MANAGER', 'CASHIER'),
@@ -350,7 +350,7 @@ router.post(
     }
 );
 
-// POST /api/sales/:id/void — OWNER direct void/reversal
+// POST /api/sales/:id/void â€” OWNER direct void/reversal
 router.post(
     '/:id/void',
     requireRole('OWNER'),
@@ -421,7 +421,7 @@ router.get('/:id', async (req, res) => {
 });
 
 // =============================================
-// PUT /api/sales/:id — BLOCKED (append-only)
+// PUT /api/sales/:id â€” BLOCKED (append-only)
 // =============================================
 router.put('/:id', (req, res) => {
     res.status(405).json({
@@ -431,7 +431,7 @@ router.put('/:id', (req, res) => {
 });
 
 // =============================================
-// DELETE /api/sales/:id — BLOCKED (append-only)
+// DELETE /api/sales/:id â€” BLOCKED (append-only)
 // =============================================
 router.delete('/:id', (req, res) => {
     res.status(405).json({
