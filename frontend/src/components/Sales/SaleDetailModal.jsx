@@ -1,4 +1,5 @@
 // frontend/src/components/Sales/SaleDetailModal.jsx
+// v1.7.1 — Deleted item badge from inventoryDeleted flag.
 // v1.7.0 — money exact 2 decimals; pending sale state; paid/balance shown.
 // v1.6.1-prod — Effective cost per sold unit; totals summed from rows.
 // v1.6.0-prod — soldUnit label for all non-base units.
@@ -150,6 +151,11 @@ const SaleDetailModal = ({ isOpen, sale, isLoading, onClose, businessInfo = null
                   <tr key={idx} className="hover:bg-gray-50 dark:hover:bg-slate-700/50">
                     <td className="px-3 py-2 text-gray-900 dark:text-white">
                       {item.name}
+                      {item.inventoryDeleted && (
+                        <span className="ml-2 px-1.5 py-0.5 rounded text-[10px] font-medium bg-red-100 text-red-700 dark:bg-red-900/30 dark:text-red-400 whitespace-nowrap">
+                          Deleted item
+                        </span>
+                      )}
                       {multiplier !== 1 && (
                         <span className="block text-xs text-blue-500 mt-0.5">({multiplier}x base)</span>
                       )}

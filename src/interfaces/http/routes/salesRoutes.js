@@ -1,4 +1,5 @@
 // src/interfaces/http/routes/salesRoutes.js
+// v3.1.6 — GET /:id enriches sale items with inventoryDeleted flag.
 // v3.1.5 — M6 gate: offline-replica support.
 //          - GET /: ?since= → bypass cache, incremental pull by updated_at (cursor-safe order
 //                   updated_at ASC, id ASC), returns data { sales, hasMore } + serverTime.
@@ -254,6 +255,15 @@ router.get('/:id', async (req, res) => {
         if (sale.business_id !== businessId) {
             return res.status(403).json({ success: false, message: 'Access denied' });
         }
+
+        const saleItems = Array.isArray(sale.items) ? sale.items : [];
+        await Promise.all(saleItems.map(async (item) => {
+            const inventoryId = Number(item.inventoryId);
+            if (!inventoryId) return;
+            const inventoryItem = await inventoryRepo.findById(inventoryId, { includeDeleted: true });
+            item.inventoryDeleted = !!inventoryItem?.deleted_at
+                && inventoryItem.business_id === businessId;
+        }));
 
         res.json({ success: true, data: sale });
     } catch (error) {
