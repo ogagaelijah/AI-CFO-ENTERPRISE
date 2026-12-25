@@ -1,17 +1,23 @@
 // frontend/src/components/Sales/SaleDetailModal.jsx
+// v1.8.0 — Sale void/reversal: VOIDED/REVERSED banner (reason, date),
+//          void_requests audit history, receipt buttons labelled
+//          with lifecycle status.
 // v1.7.1 — Deleted item badge from inventoryDeleted flag.
 // v1.7.0 — money exact 2 decimals; pending sale state; paid/balance shown.
 // v1.6.1-prod — Effective cost per sold unit; totals summed from rows.
 // v1.6.0-prod — soldUnit label for all non-base units.
 // v1.5.0-prod — Lazy-loaded sale receipt PDF.
 
-import { X, Printer, Download } from 'lucide-react';
+import { X, Printer, Download, Ban } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext';
 import { printSaleReceipt, downloadSaleReceiptPDF } from '../../utils/saleReceipt';
 import CommentSection from '../Comments/CommentSection';
 
 const formatMoney = (value) =>
   `₦${Number(value || 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+
+const formatDateTime = (value) =>
+  value ? new Date(value).toLocaleString() : 'N/A';
 
 const SaleDetailModal = ({ isOpen, sale, isLoading, onClose, businessInfo = null }) => {
   const { user } = useAuth();
@@ -31,6 +37,10 @@ const SaleDetailModal = ({ isOpen, sale, isLoading, onClose, businessInfo = null
 
   const items = sale.items || [];
   const isPending = sale.invoice_no === 'pending' || sale._pending;
+  const lifecycle = sale.lifecycle_status || 'ACTIVE';
+  const isVoided = lifecycle === 'VOIDED';
+  const isReversed = lifecycle === 'REVERSED';
+  const voidRequests = Array.isArray(sale.void_requests) ? sale.void_requests : [];
   const statusColor =
     sale.payment_status === 'PAID'
       ? 'bg-green-100 text-green-700 dark:bg-green-900/30 dark:text-green-400'
@@ -96,6 +106,26 @@ const SaleDetailModal = ({ isOpen, sale, isLoading, onClose, businessInfo = null
             </div>
           )}
 
+          {(isVoided || isReversed) && (
+            <div className={`border px-4 py-3 rounded-lg text-sm ${isVoided
+              ? 'bg-red-50 dark:bg-red-900/20 border-red-200 dark:border-red-800 text-red-800 dark:text-red-300'
+              : 'bg-purple-50 dark:bg-purple-900/20 border-purple-200 dark:border-purple-800 text-purple-800 dark:text-purple-300'}`}>
+              <p className="font-bold flex items-center gap-2">
+                <Ban className="w-4 h-4" />
+                {isVoided ? 'This sale was VOIDED' : 'This sale was REVERSED'}
+              </p>
+              <p className="mt-1">
+                {isVoided ? formatDateTime(sale.voided_at) : formatDateTime(sale.reversed_at)}
+                {sale.void_reason ? ` — ${sale.void_reason}` : ''}
+              </p>
+              <p className="mt-1 text-xs opacity-80">
+                {isVoided
+                  ? 'Excluded from revenue, profit and stock as if it never happened.'
+                  : 'Original period kept; negative reversal booked in the reversal period. Stock restored.'}
+              </p>
+            </div>
+          )}
+
           <div className="grid grid-cols-2 gap-4 text-sm">
             <div>
               <p className="text-gray-500 dark:text-gray-400">Customer</p>
@@ -104,6 +134,11 @@ const SaleDetailModal = ({ isOpen, sale, isLoading, onClose, businessInfo = null
             <div>
               <p className="text-gray-500 dark:text-gray-400">Payment Status</p>
               <span className={`px-2 py-1 rounded-full text-xs font-medium ${statusColor}`}>{sale.payment_status}</span>
+              {(isVoided || isReversed) && (
+                <span className={`ml-1 px-2 py-1 rounded-full text-xs font-bold text-white ${isVoided ? 'bg-red-600' : 'bg-purple-600'}`}>
+                  {lifecycle}
+                </span>
+              )}
             </div>
             <div>
               <p className="text-gray-500 dark:text-gray-400">Date</p>
@@ -195,6 +230,34 @@ const SaleDetailModal = ({ isOpen, sale, isLoading, onClose, businessInfo = null
             </p>
           )}
 
+          {voidRequests.length > 0 && (
+            <div className="border border-gray-200 dark:border-slate-700 rounded-lg p-3">
+              <p className="text-sm font-bold text-gray-900 dark:text-white mb-2">Void request history</p>
+              <ul className="space-y-2 text-sm">
+                {voidRequests.map((r) => (
+                  <li key={r.id} className="flex flex-col gap-0.5">
+                    <span className="text-gray-900 dark:text-white">
+                      <span className={`px-2 py-0.5 rounded-full text-xs font-medium mr-2 ${
+                        r.status === 'APPROVED' ? 'bg-red-100 text-red-700 dark:bg-red-900/30 dark:text-red-400'
+                        : r.status === 'REJECTED' ? 'bg-gray-100 text-gray-700 dark:bg-slate-700 dark:text-gray-300'
+                        : 'bg-amber-100 text-amber-700 dark:bg-amber-900/30 dark:text-amber-400'}`}>
+                        {r.status}{r.resolution_type ? ` · ${r.resolution_type}` : ''}
+                      </span>
+                      {r.reason}
+                    </span>
+                    <span className="text-xs text-gray-500 dark:text-gray-400">
+                      Requested {formatDateTime(r.created_at)}
+                      {r.requested_by_name ? ` by ${r.requested_by_name}` : ''}
+                      {r.reviewed_at ? ` · Reviewed ${formatDateTime(r.reviewed_at)}` : ''}
+                      {r.reviewed_by_name ? ` by ${r.reviewed_by_name}` : ''}
+                      {r.review_note ? ` · "${r.review_note}"` : ''}
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+
           {!isPending && <CommentSection entityType="SALE" entityId={sale.id} />}
 
           <div className="flex flex-col sm:flex-row sm:justify-end gap-2 pt-4 border-t border-gray-200 dark:border-slate-700">
@@ -202,11 +265,11 @@ const SaleDetailModal = ({ isOpen, sale, isLoading, onClose, businessInfo = null
               <>
                 <button type="button" onClick={handleDownloadPDF}
                   className="inline-flex items-center justify-center gap-2 px-4 py-2 bg-gray-100 dark:bg-gray-700 hover:bg-gray-200 dark:hover:bg-gray-600 text-gray-700 dark:text-gray-300 text-sm font-medium rounded-lg transition">
-                  <Download className="w-4 h-4" /> Download PDF
+                  <Download className="w-4 h-4" /> Download PDF{(isVoided || isReversed) ? ` (${lifecycle})` : ''}
                 </button>
                 <button type="button" onClick={handlePrint}
                   className="inline-flex items-center justify-center gap-2 px-4 py-2 bg-primary-600 hover:bg-primary-700 text-white text-sm font-medium rounded-lg transition shadow-sm">
-                  <Printer className="w-4 h-4" /> Print Receipt
+                  <Printer className="w-4 h-4" /> Print Receipt{(isVoided || isReversed) ? ` (${lifecycle})` : ''}
                 </button>
               </>
             )}

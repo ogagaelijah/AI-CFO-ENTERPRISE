@@ -1,4 +1,9 @@
 // src/interfaces/http/routes/salesRoutes.js
+// v3.2.0 — Sale void/reversal endpoints (migrations 045, 046):
+//          POST /:id/void-request (staff), POST /:id/void (owner direct),
+//          GET /void-requests/pending (owner),
+//          POST /void-requests/:requestId/approve|reject (owner).
+//          GET /:id now attaches void_requests audit history.
 // v3.1.6 — GET /:id enriches sale items with inventoryDeleted flag.
 // v3.1.5 — M6 gate: offline-replica support.
 //          - GET /: ?since= → bypass cache, incremental pull by updated_at (cursor-safe order
@@ -19,7 +24,9 @@
 const express = require('express');
 const router = express.Router();
 const RecordSaleUseCase = require('../../../application/useCases/sales/RecordSaleUseCase');
+const VoidSaleUseCase = require('../../../application/useCases/sales/VoidSaleUseCase');
 const SaleRepository = require('../../../infrastructure/database/sqlite/repositories/SaleRepository');
+const SaleVoidRequestRepository = require('../../../infrastructure/database/sqlite/repositories/SaleVoidRequestRepository');
 const InventoryRepository = require('../../../infrastructure/database/sqlite/repositories/InventoryRepository');
 const DebtorRepository = require('../../../infrastructure/database/sqlite/repositories/DebtorRepository');
 const CustomerRepository = require('../../../infrastructure/database/sqlite/repositories/CustomerRepository');
@@ -36,6 +43,7 @@ const {
 } = require('../utils/pagination');
 
 const saleRepo = new SaleRepository();
+const saleVoidRequestRepo = new SaleVoidRequestRepository();
 const inventoryRepo = new InventoryRepository();
 const debtorRepo = new DebtorRepository();
 const customerRepo = new CustomerRepository();
@@ -50,6 +58,15 @@ const recordSaleUseCase = new RecordSaleUseCase(
     paymentRepo,
     inventoryMovementRepo
 );
+
+const voidSaleUseCase = new VoidSaleUseCase({
+    saleRepository: saleRepo,
+    saleVoidRequestRepository: saleVoidRequestRepo,
+    inventoryRepository: inventoryRepo,
+    debtorRepository: debtorRepo,
+    paymentRepository: paymentRepo,
+    inventoryMovementRepository: inventoryMovementRepo,
+});
 
 router.use(authMiddleware);
 
@@ -66,6 +83,15 @@ function classifyError(error) {
   if (/not found|does not exist/i.test(msg)) return 404;
   if (/required|invalid|must be|cannot|exceed|only whitespace|minLength|too long|not found for/i.test(msg)) return 400;
   return 500;
+}
+
+function sendVoidError(res, error, label) {
+    console.error(`[salesRoutes] ${label} error:`, error.message);
+    const status = error.statusCode || classifyError(error);
+    res.status(status).json({
+        success: false,
+        message: error.message || 'Void operation failed',
+    });
 }
 
 // =============================================
@@ -236,6 +262,123 @@ router.post(
 );
 
 // =============================================
+// VOID / REVERSAL — must precede GET /:id
+// =============================================
+
+// GET /api/sales/void-requests/pending — OWNER
+router.get('/void-requests/pending', requireRole('OWNER'), async (req, res) => {
+    try {
+        const requests = await voidSaleUseCase.listPending({
+            businessId: req.user.businessId,
+        });
+        res.json({ success: true, data: { requests, count: requests.length } });
+    } catch (error) {
+        sendVoidError(res, error, 'GET void-requests/pending');
+    }
+});
+
+// POST /api/sales/void-requests/:requestId/approve — OWNER
+router.post(
+    '/void-requests/:requestId/approve',
+    requireRole('OWNER'),
+    invalidateAfterWrite,
+    async (req, res) => {
+        try {
+            const result = await voidSaleUseCase.approveRequest({
+                businessId: req.user.businessId,
+                requestId: req.params.requestId,
+                userId: req.user.id,
+                isOwner: req.user.role === 'OWNER',
+                reviewNote: req.body.reviewNote ?? req.body.review_note ?? null,
+            });
+            res.json({
+                success: true,
+                message: result.resolutionType === 'VOID' ? 'Sale voided' : 'Sale reversed',
+                data: result,
+            });
+        } catch (error) {
+            sendVoidError(res, error, 'POST void-requests approve');
+        }
+    }
+);
+
+// POST /api/sales/void-requests/:requestId/reject — OWNER
+router.post(
+    '/void-requests/:requestId/reject',
+    requireRole('OWNER'),
+    invalidateAfterWrite,
+    async (req, res) => {
+        try {
+            const result = await voidSaleUseCase.rejectRequest({
+                businessId: req.user.businessId,
+                requestId: req.params.requestId,
+                userId: req.user.id,
+                isOwner: req.user.role === 'OWNER',
+                reviewNote: req.body.reviewNote ?? req.body.review_note ?? null,
+            });
+            res.json({ success: true, message: 'Void request rejected', data: result });
+        } catch (error) {
+            sendVoidError(res, error, 'POST void-requests reject');
+        }
+    }
+);
+
+// POST /api/sales/:id/void-request — staff request, owner reviews
+router.post(
+    '/:id/void-request',
+    requireRole('OWNER', 'ADMIN', 'MANAGER', 'CASHIER'),
+    invalidateAfterWrite,
+    async (req, res) => {
+        try {
+            const result = await voidSaleUseCase.requestVoid({
+                businessId: req.user.businessId,
+                saleId: req.params.id,
+                userId: req.user.id,
+                reason: req.body.reason,
+                clientId: req.body.clientId ?? req.body.client_id ?? null,
+            });
+            res.status(result.duplicate ? 200 : 201).json({
+                success: true,
+                message: result.duplicate
+                    ? 'Void request already recorded (idempotent sync).'
+                    : 'Void request submitted for owner approval',
+                data: result,
+            });
+        } catch (error) {
+            sendVoidError(res, error, 'POST void-request');
+        }
+    }
+);
+
+// POST /api/sales/:id/void — OWNER direct void/reversal
+router.post(
+    '/:id/void',
+    requireRole('OWNER'),
+    invalidateAfterWrite,
+    async (req, res) => {
+        try {
+            const result = await voidSaleUseCase.directVoid({
+                businessId: req.user.businessId,
+                saleId: req.params.id,
+                userId: req.user.id,
+                isOwner: req.user.role === 'OWNER',
+                reason: req.body.reason,
+                clientId: req.body.clientId ?? req.body.client_id ?? null,
+            });
+            res.json({
+                success: true,
+                message: result.duplicate
+                    ? 'Sale already voided (idempotent sync).'
+                    : result.resolutionType === 'VOID' ? 'Sale voided' : 'Sale reversed',
+                data: result,
+            });
+        } catch (error) {
+            sendVoidError(res, error, 'POST void');
+        }
+    }
+);
+
+// =============================================
 // GET /api/sales/:id
 // =============================================
 router.get('/:id', async (req, res) => {
@@ -264,6 +407,8 @@ router.get('/:id', async (req, res) => {
             item.inventoryDeleted = !!inventoryItem?.deleted_at
                 && inventoryItem.business_id === businessId;
         }));
+
+        sale.void_requests = await saleVoidRequestRepo.listBySaleId(sale.id);
 
         res.json({ success: true, data: sale });
     } catch (error) {

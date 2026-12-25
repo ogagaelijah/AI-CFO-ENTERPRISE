@@ -1,4 +1,9 @@
 // frontend/src/db/replicaRepository.js
+// v1.1.0 — Sale void/reversal (migration 045): lifecycle fields carried
+//          through applySalesPage + normalizeSale (lifecycle_status
+//          defaults ACTIVE for pre-v3 replica rows, void_reason,
+//          voided_at/by, reversed_at/by, reversal_payment_id).
+//          Adds upsertSaleIntoReplica for void/approve responses.
 // v1.0.3 — Inventory packs canonicalized to snake_case
 //          (pack_name/selling_price) in normalizeItem and
 //          applyInventoryPage; normalizeItem exposes synced.
@@ -363,6 +368,13 @@ function normalizeSale(row) {
     base_qty: Number(row.base_qty) || 0,
     sold_unit: row.sold_unit || 'Piece',
     unit_multiplier: Number(row.unit_multiplier) || 1,
+    lifecycle_status: row.lifecycle_status || 'ACTIVE',
+    void_reason: row.void_reason ?? null,
+    voided_at: row.voided_at ?? null,
+    voided_by: row.voided_by ?? null,
+    reversed_at: row.reversed_at ?? null,
+    reversed_by: row.reversed_by ?? null,
+    reversal_payment_id: row.reversal_payment_id ?? null,
     updated_at: row.updated_at,
   };
 }
@@ -398,6 +410,13 @@ async function applySalesPage(sales) {
         base_qty: Number(s.base_qty) || 0,
         sold_unit: s.sold_unit ?? 'Piece',
         unit_multiplier: Number(s.unit_multiplier) || 1,
+        lifecycle_status: s.lifecycle_status ?? 'ACTIVE',
+        void_reason: s.void_reason ?? null,
+        voided_at: s.voided_at ?? null,
+        voided_by: s.voided_by ?? null,
+        reversed_at: s.reversed_at ?? null,
+        reversed_by: s.reversed_by ?? null,
+        reversal_payment_id: s.reversal_payment_id ?? null,
         updated_at: s.updated_at ?? null,
       });
       upserted++;
@@ -473,6 +492,14 @@ export async function getSalesHistoryFromReplica({ page = 1, limit = 20 } = {}) 
 export async function getSaleDetailFromReplica(id) {
   const row = await getByIdCoerced(db.salesHistory, id);
   return row ? normalizeSale(row) : null;
+}
+
+// Single-row upsert — apply data.sale from a void/approve response
+// without a full pull, so badges update immediately.
+export async function upsertSaleIntoReplica(sale) {
+  if (!sale || sale.id == null) return null;
+  await applySalesPage([sale]);
+  return getSaleDetailFromReplica(sale.id);
 }
 
 // ───────────────────────────── Debtors ─────────────────────────────

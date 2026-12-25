@@ -1,4 +1,16 @@
 // src/infrastructure/database/sqlite/repositories/SaleRepository.js
+// v3.8.2 — _reversalClone() also negates items[] quantity/total/cogs/profit,
+//          so item-level aggregation (top products) nets on reversal.
+// v3.8.1 — Adds markVoidedOrReversed(): guarded ACTIVE-only lifecycle transition.
+// v3.8.0 — Sale void/reversal lifecycle (migration 045).
+//          - Report-facing reads return EFFECTIVE sales:
+//            findByDateRange: VOIDED excluded; REVERSED original kept in its
+//              sale period + negative clone (is_reversal) in reversal period.
+//            findByBusinessId/findByUserId/getStats/countByDateRange:
+//              VOIDED and REVERSED excluded (all-time net = same, no fake rows).
+//          - Raw reads unchanged: findById, findByClientId, paginated list,
+//            countByBusinessId, findByBusinessIdSince (replica), filters,
+//            findByCustomerId. List/detail/sync must see voided sales.
 // v3.7.0 — M6 gate: offline-replica support.
 //          - NEW findByBusinessIdSince(businessId, since, { limit, offset }) —
 //            incremental pull on updated_at, cursor-safe ORDER BY updated_at ASC, id ASC.
@@ -43,7 +55,36 @@ class SaleRepository extends BaseRepository {
             balance_remaining: Number(row.balance_remaining) || 0,
             base_qty: Number(row.base_qty) || 0,
             unit_multiplier: Number(row.unit_multiplier) || 1,
+            lifecycle_status: row.lifecycle_status || 'ACTIVE',
+            reversal_payment_id: row.reversal_payment_id != null
+                ? Number(row.reversal_payment_id) : null,
             items,
+        };
+    }
+
+    // Negative mirror of a reversed sale, dated at reversal time.
+    // Lets every existing calculator net correctly with zero changes.
+    _reversalClone(sale) {
+        return {
+            ...sale,
+            id: -sale.id,
+            original_sale_id: sale.id,
+            is_reversal: true,
+            sale_date: sale.reversed_at,
+            quantity: -sale.quantity,
+            base_qty: -sale.base_qty,
+            total_price: -sale.total_price,
+            cogs: -sale.cogs,
+            gross_profit: -sale.gross_profit,
+            amount_paid: -sale.amount_paid,
+            balance_remaining: 0,
+            items: (Array.isArray(sale.items) ? sale.items : []).map(item => ({
+                ...item,
+                quantity: -(Number(item.quantity) || 0),
+                total: -(Number(item.total) || 0),
+                cogs: -(Number(item.cogs) || 0),
+                profit: -(Number(item.profit) || 0),
+            })),
         };
     }
 
@@ -102,9 +143,10 @@ class SaleRepository extends BaseRepository {
         return this._hydrate(result.rows[0] || null);
     }
 
-    // ★ NEW v3.7.0 — incremental pull for offline replica.
+    // ★ v3.7.0 — incremental pull for offline replica.
     //   Cursor-safe ordering (updated_at, id) on ties. Matches since on updated_at
     //   (mutation time), NOT sale_date (business date).
+    //   Raw on purpose: replica must receive VOIDED/REVERSED status changes.
     async findByBusinessIdSince(businessId, since, { limit = 500, offset = 0 } = {}) {
         const result = await this._query(
             `SELECT * FROM sales
@@ -116,9 +158,12 @@ class SaleRepository extends BaseRepository {
         return result.rows.map(row => this._hydrate(row));
     }
 
+    // Effective: VOIDED/REVERSED excluded (all-time view, nets to zero).
     async findByBusinessId(businessId) {
         const result = await this._query(
-            'SELECT * FROM sales WHERE business_id = $1 ORDER BY sale_date DESC',
+            `SELECT * FROM sales
+             WHERE business_id = $1 AND lifecycle_status = 'ACTIVE'
+             ORDER BY sale_date DESC`,
             [businessId]
         );
         return result.rows.map(row => this._hydrate(row));
@@ -143,32 +188,67 @@ class SaleRepository extends BaseRepository {
         return result.rows[0]?.count || 0;
     }
 
+    // Effective: VOIDED/REVERSED excluded.
     async findByUserId(userId) {
         const result = await this._query(
-            'SELECT * FROM sales WHERE user_id = $1 ORDER BY sale_date DESC',
+            `SELECT * FROM sales
+             WHERE user_id = $1 AND lifecycle_status = 'ACTIVE'
+             ORDER BY sale_date DESC`,
             [userId]
         );
         return result.rows.map(row => this._hydrate(row));
     }
 
+    // Effective, period-correct:
+    //   VOIDED never appears. REVERSED original appears in its sale period,
+    //   negative clone appears in the reversal period.
     async findByDateRange(businessId, startDate, endDate) {
         const result = await this._query(
-            `SELECT * FROM sales
+            `SELECT *,
+                (DATE(sale_date) >= DATE($2) AND DATE(sale_date) <= DATE($3)) AS _in_sale_range,
+                (lifecycle_status = 'REVERSED'
+                 AND DATE(reversed_at) >= DATE($2)
+                 AND DATE(reversed_at) <= DATE($3)) AS _in_reversal_range
+             FROM sales
              WHERE business_id = $1
-               AND DATE(sale_date) >= DATE($2)
-               AND DATE(sale_date) <= DATE($3)
+               AND (
+                    (lifecycle_status <> 'VOIDED'
+                     AND DATE(sale_date) >= DATE($2)
+                     AND DATE(sale_date) <= DATE($3))
+                 OR (lifecycle_status = 'REVERSED'
+                     AND DATE(reversed_at) >= DATE($2)
+                     AND DATE(reversed_at) <= DATE($3))
+               )
              ORDER BY sale_date DESC`,
             [businessId, startDate, endDate]
         );
-        return result.rows.map(row => this._hydrate(row));
+
+        const out = [];
+        for (const row of result.rows) {
+            const sale = this._hydrate(row);
+            const inSaleRange = row._in_sale_range === true;
+            const inReversalRange = row._in_reversal_range === true;
+            delete sale._in_sale_range;
+            delete sale._in_reversal_range;
+            if (inSaleRange && sale.lifecycle_status !== 'VOIDED') out.push(sale);
+            if (inReversalRange) out.push(this._reversalClone(sale));
+        }
+        return out.sort((a, b) => new Date(b.sale_date) - new Date(a.sale_date));
     }
 
+    // Effective count: +1 per non-voided sale in range, -1 per reversal in range.
     async countByDateRange(businessId, startDate, endDate) {
         const result = await this._query(
-            `SELECT COUNT(*)::int AS count FROM sales
-             WHERE business_id = $1
-               AND DATE(sale_date) >= DATE($2)
-               AND DATE(sale_date) <= DATE($3)`,
+            `SELECT COALESCE(SUM(
+                (CASE WHEN lifecycle_status <> 'VOIDED'
+                       AND DATE(sale_date) >= DATE($2)
+                       AND DATE(sale_date) <= DATE($3) THEN 1 ELSE 0 END)
+              + (CASE WHEN lifecycle_status = 'REVERSED'
+                       AND DATE(reversed_at) >= DATE($2)
+                       AND DATE(reversed_at) <= DATE($3) THEN -1 ELSE 0 END)
+             ), 0)::int AS count
+             FROM sales
+             WHERE business_id = $1`,
             [businessId, startDate, endDate]
         );
         return result.rows[0]?.count || 0;
@@ -229,6 +309,7 @@ class SaleRepository extends BaseRepository {
         return `SALE-${String(next).padStart(4, '0')}`;
     }
 
+    // Effective: ACTIVE only. VOIDED excluded, REVERSED nets to zero.
     async getStats(businessId) {
         const result = await this._query(
             `SELECT
@@ -240,7 +321,7 @@ class SaleRepository extends BaseRepository {
                 COALESCE(AVG(margin_percentage), 0) as avg_margin,
                 COUNT(DISTINCT customer_name)::int as unique_customers
              FROM sales
-             WHERE business_id = $1`,
+             WHERE business_id = $1 AND lifecycle_status = 'ACTIVE'`,
             [businessId]
         );
         const r = result.rows[0] || {};
@@ -271,6 +352,7 @@ class SaleRepository extends BaseRepository {
             'cogs', 'gross_profit', 'margin_percentage',
             'invoice_no', 'notes', 'business_id', 'user_id',
             // Note: base_qty, sold_unit, unit_multiplier, client_id are immutable after create
+            // Note: lifecycle_status deliberately NOT updatable here; void flow only.
         ];
 
         for (const key of allowed) {
@@ -298,6 +380,27 @@ class SaleRepository extends BaseRepository {
 
         if (result.rowCount === 0) throw new Error('Sale not found or no changes made');
         return this.findById(id);
+    }
+
+    // Guarded lifecycle transition: only an ACTIVE sale can be voided/reversed.
+    // Returns updated sale, or null if already voided/reversed (race).
+    async markVoidedOrReversed(id, { resolutionType, reason, userId, reversalPaymentId = null }) {
+        const isVoid = resolutionType === 'VOID';
+        const result = await this._query(
+            `UPDATE sales
+             SET lifecycle_status = $2,
+                 void_reason = $3,
+                 voided_at = CASE WHEN $6 THEN NOW() ELSE voided_at END,
+                 voided_by = CASE WHEN $6 THEN $4 ELSE voided_by END,
+                 reversed_at = CASE WHEN $6 THEN reversed_at ELSE NOW() END,
+                 reversed_by = CASE WHEN $6 THEN reversed_by ELSE $4 END,
+                 reversal_payment_id = $5,
+                 updated_at = NOW()
+             WHERE id = $1 AND lifecycle_status = 'ACTIVE'
+             RETURNING *`,
+            [id, isVoid ? 'VOIDED' : 'REVERSED', reason, userId, reversalPaymentId, isVoid]
+        );
+        return this._hydrate(result.rows[0] || null);
     }
 
     async delete(id) {
