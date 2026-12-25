@@ -1,4 +1,5 @@
 // frontend/src/components/Inventory/AddStockModal.jsx
+// v3.5.0 — Total Cost exact 2 decimals, tabular-nums on numeric inputs.
 // v3.4.1-prod — Fixes Base Unit dropdown for Pack/Carton scenarios.
 //               - Adds Pack, Box, Bottle, Crate. Splits Piece / Roll cleanly.
 //               - Label: "Base Unit (unit stock is counted in)" — not "smallest".
@@ -9,6 +10,12 @@ import { useState } from 'react';
 import { X, Plus, Trash2 } from 'lucide-react';
 import { useWriteGuard } from '../../hooks/useWriteGuard';
 import ReadOnlyBanner from '../common/ReadOnlyBanner';
+
+const formatMoney = (value) =>
+  `₦${Number(value || 0).toLocaleString(undefined, {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  })}`;
 
 const AddStockModal = ({ isOpen, onClose, onSubmit }) => {
   const { canWrite, guardMessage } = useWriteGuard();
@@ -75,7 +82,6 @@ const AddStockModal = ({ isOpen, onClose, onSubmit }) => {
       return;
     }
 
-    // ★ FIXED v3.4.1: Validate packs before submit — prevents 0 / negative / duplicate packs.
     const seen = new Set();
     for (const p of formData.packs) {
       const name = String(p.packName || '').trim();
@@ -194,7 +200,7 @@ const AddStockModal = ({ isOpen, onClose, onSubmit }) => {
                 type="number"
                 value={formData.quantity}
                 onChange={(e) => setFormData({ ...formData, quantity: e.target.value })}
-                className="w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 text-gray-900 dark:text-white focus:ring-2 focus:ring-primary-500 focus:border-transparent"
+                className="w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 text-gray-900 dark:text-white focus:ring-2 focus:ring-primary-500 focus:border-transparent tabular-nums"
                 min="0"
                 step="any"
                 placeholder="e.g. 100.5"
@@ -213,7 +219,7 @@ const AddStockModal = ({ isOpen, onClose, onSubmit }) => {
               type="number"
               value={formData.costPrice}
               onChange={(e) => setFormData({ ...formData, costPrice: e.target.value })}
-              className="w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 text-gray-900 dark:text-white focus:ring-2 focus:ring-primary-500 focus:border-transparent"
+              className="w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 text-gray-900 dark:text-white focus:ring-2 focus:ring-primary-500 focus:border-transparent tabular-nums"
               min="0"
               step="any"
               placeholder="0.00"
@@ -229,10 +235,10 @@ const AddStockModal = ({ isOpen, onClose, onSubmit }) => {
           <div className="space-y-4">
             <div className="bg-gray-50 dark:bg-gray-700/50 rounded-lg p-4 space-y-2 mb-4">
               <p className="text-sm text-gray-600 dark:text-gray-400">Confirm base stock:</p>
-              <div className="space-y-1 text-sm">
+              <div className="space-y-1 text-sm tabular-nums">
                 <p><span className="font-medium text-gray-700 dark:text-gray-300">Item:</span> {formData.itemName}</p>
                 <p><span className="font-medium text-gray-700 dark:text-gray-300">Quantity:</span> {qty} {formData.baseUnit}s</p>
-                <p><span className="font-medium text-gray-700 dark:text-gray-300">Total Cost:</span> ₦{totalCost.toLocaleString()}</p>
+                <p><span className="font-medium text-gray-700 dark:text-gray-300">Total Cost:</span> {formatMoney(totalCost)}</p>
               </div>
             </div>
 
@@ -244,7 +250,7 @@ const AddStockModal = ({ isOpen, onClose, onSubmit }) => {
                 type="number"
                 value={formData.sellingPrice}
                 onChange={(e) => setFormData({ ...formData, sellingPrice: e.target.value })}
-                className="w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 text-gray-900 dark:text-white focus:ring-2 focus:ring-primary-500 focus:border-transparent"
+                className="w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-700 text-gray-900 dark:text-white focus:ring-2 focus:ring-primary-500 focus:border-transparent tabular-nums"
                 min="0"
                 step="any"
                 placeholder="0.00"
@@ -273,7 +279,7 @@ const AddStockModal = ({ isOpen, onClose, onSubmit }) => {
                       placeholder="Qty"
                       value={pack.multiplier}
                       onChange={(e) => handlePackChange(index, 'multiplier', e.target.value)}
-                      className="w-full px-2 py-1.5 text-sm border rounded dark:bg-slate-800 dark:border-slate-600 dark:text-white"
+                      className="w-full px-2 py-1.5 text-sm border rounded dark:bg-slate-800 dark:border-slate-600 dark:text-white tabular-nums"
                       step="any"
                     />
                   </div>
@@ -283,7 +289,7 @@ const AddStockModal = ({ isOpen, onClose, onSubmit }) => {
                       placeholder="Price ₦"
                       value={pack.sellingPrice}
                       onChange={(e) => handlePackChange(index, 'sellingPrice', e.target.value)}
-                      className="w-full px-2 py-1.5 text-sm border rounded dark:bg-slate-800 dark:border-slate-600 dark:text-white"
+                      className="w-full px-2 py-1.5 text-sm border rounded dark:bg-slate-800 dark:border-slate-600 dark:text-white tabular-nums"
                       step="any"
                     />
                   </div>

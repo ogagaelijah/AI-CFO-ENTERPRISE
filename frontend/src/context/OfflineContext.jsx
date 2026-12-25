@@ -1,0 +1,264 @@
+// frontend/src/context/OfflineContext.jsx
+// v1.1.0 — cancelPendingRecords({ table: [ids] }): cancels PENDING
+//          queue records (synced=0 only, enforced in localDB) and
+//          refreshes queue. For delete item + pending sales flow.
+// v1.0.3 — Phase M6-W: web offline context. Mirrors mobile OfflineContext v4.1.2.
+//          - v1.0.1: token guard on every sync trigger (getStoredToken).
+//          - v1.0.2: addExpenseToQueue added (merge).
+//          - v1.0.3: foreground sync throttled 20s (industry staleTime
+//            pattern). Bypassed if queue pending. Boot/reconnect/retry/
+//            manual syncQueue are NOT throttled.
+//          - Aggregate queue, add*ToQueue, syncQueue push-then-pull,
+//            online/offline, 800ms reconnect, 30s retry, visibility sync.
+//          - Boot (online + token): pending → syncQueue, else pullAllReplicas.
+
+import React, {
+  createContext,
+  useState,
+  useContext,
+  useEffect,
+  useCallback,
+  useRef,
+} from 'react';
+import {
+  addLocalRecord,
+  getAllRecords,
+  migrateLegacyQueue,
+  removePendingRecords,
+} from '../db/localDB';
+import { syncAll, pullAllReplicas } from '../db/replicaSync';
+import { getStoredToken } from '../services/api';
+
+const OfflineContext = createContext({});
+
+const RETRY_INTERVAL_MS = 30000;
+const RECONNECT_DELAY_MS = 800;
+const FOREGROUND_COOLDOWN_MS = 20000;
+const PENDING_TABLES = [
+  'pendingSales',
+  'pendingInventory',
+  'offlineCustomers',
+  'pendingExpenses',
+  'pendingDebtorPayments',
+];
+
+const getInitialOnline = () =>
+  typeof navigator !== 'undefined' ? navigator.onLine !== false : true;
+
+const canSync = () => {
+  try {
+    return !!getStoredToken();
+  } catch {
+    return false;
+  }
+};
+
+export const OfflineProvider = ({ children }) => {
+  const [isOnline, setIsOnline] = useState(getInitialOnline);
+  const [queue, setQueue] = useState([]);
+
+  const prevOnlineRef = useRef(getInitialOnline());
+  const isOnlineRef = useRef(getInitialOnline());
+  const queueRef = useRef([]);
+  const syncTimeoutRef = useRef(null);
+  const syncInFlightRef = useRef(false);
+  const mountedRef = useRef(true);
+  const lastSyncAtRef = useRef(0);
+
+  const setOnlineBoth = useCallback((online) => {
+    prevOnlineRef.current = online;
+    isOnlineRef.current = online;
+    if (mountedRef.current) setIsOnline(online);
+  }, []);
+
+  const refreshQueue = useCallback(async () => {
+    try {
+      await migrateLegacyQueue();
+      const all = [];
+      for (const table of PENDING_TABLES) {
+        try {
+          const rows = await getAllRecords(table);
+          for (const r of rows) {
+            if (Number(r.synced) === 0) all.push({ ...r, _table: table });
+          }
+        } catch (e) {
+          console.error(`[Offline] refreshQueue ${table} failed:`, e.message);
+        }
+      }
+      all.sort((a, b) =>
+        String(a.createdAt || '').localeCompare(String(b.createdAt || ''))
+      );
+      queueRef.current = all;
+      if (mountedRef.current) setQueue(all);
+      return all;
+    } catch (e) {
+      console.error('[Offline] refreshQueue failed:', e.message);
+      return [];
+    }
+  }, []);
+
+  useEffect(() => {
+    refreshQueue();
+  }, [refreshQueue]);
+
+  const addSaleToQueue = useCallback(async (saleData) => {
+    const record = await addLocalRecord('pendingSales', saleData);
+    await refreshQueue();
+    return record;
+  }, [refreshQueue]);
+
+  const addInventoryToQueue = useCallback(async (data, meta = {}) => {
+    const record = await addLocalRecord('pendingInventory', data, meta);
+    await refreshQueue();
+    return record;
+  }, [refreshQueue]);
+
+  const addCustomerToQueue = useCallback(async (data) => {
+    const record = await addLocalRecord('offlineCustomers', data);
+    await refreshQueue();
+    return record;
+  }, [refreshQueue]);
+
+  const addExpenseToQueue = useCallback(async (data) => {
+    const record = await addLocalRecord('pendingExpenses', data);
+    await refreshQueue();
+    return record;
+  }, [refreshQueue]);
+
+  const addDebtorPaymentToQueue = useCallback(async (data, meta = {}) => {
+    const record = await addLocalRecord('pendingDebtorPayments', data, meta);
+    await refreshQueue();
+    return record;
+  }, [refreshQueue]);
+
+  /**
+   * Cancel not-yet-synced queue records.
+   * Usage: cancelPendingRecords({ pendingSales: [id1, id2],
+   *                               pendingInventory: [id3] })
+   * localDB enforces synced=0, so synced/failed records survive.
+   * Returns total removed.
+   */
+  const cancelPendingRecords = useCallback(
+    async (byTable = {}) => {
+      let removed = 0;
+      for (const [table, ids] of Object.entries(byTable || {})) {
+        if (!PENDING_TABLES.includes(table)) continue;
+        if (!Array.isArray(ids) || ids.length === 0) continue;
+        removed += await removePendingRecords(table, ids);
+      }
+      await refreshQueue();
+      return removed;
+    },
+    [refreshQueue]
+  );
+
+  const syncQueue = useCallback(async () => {
+    if (!isOnlineRef.current) return;
+    if (!canSync()) return;
+    if (syncInFlightRef.current) return;
+    syncInFlightRef.current = true;
+    try {
+      await syncAll();
+    } catch (e) {
+      console.error('[Offline] syncQueue failed (will retry):', e.message);
+    } finally {
+      lastSyncAtRef.current = Date.now();
+      syncInFlightRef.current = false;
+      await refreshQueue();
+    }
+  }, [refreshQueue]);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    const online = getInitialOnline();
+    prevOnlineRef.current = online;
+    setOnlineBoth(online);
+
+    if (online && canSync()) {
+      refreshQueue().then(async (pending) => {
+        if (!canSync()) return;
+        if (pending.length > 0) syncQueue();
+        else {
+          await pullAllReplicas();
+          lastSyncAtRef.current = Date.now();
+        }
+      });
+    }
+
+    const handleOnline = () => {
+      const wasOnline = prevOnlineRef.current;
+      setOnlineBoth(true);
+      if (!wasOnline && canSync()) {
+        console.log('[Offline] Network back — auto-syncing in 800ms...');
+        if (syncTimeoutRef.current) clearTimeout(syncTimeoutRef.current);
+        syncTimeoutRef.current = setTimeout(() => {
+          if (canSync()) syncQueue();
+        }, RECONNECT_DELAY_MS);
+      }
+    };
+
+    const handleOffline = () => {
+      setOnlineBoth(false);
+      if (syncTimeoutRef.current) clearTimeout(syncTimeoutRef.current);
+    };
+
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
+
+    return () => {
+      mountedRef.current = false;
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('offline', handleOffline);
+      if (syncTimeoutRef.current) clearTimeout(syncTimeoutRef.current);
+    };
+  }, [syncQueue, refreshQueue, setOnlineBoth]);
+
+  useEffect(() => {
+    if (!isOnline || queue.length === 0) return;
+    const id = setInterval(() => {
+      if (isOnlineRef.current && queueRef.current.length > 0 && canSync()) {
+        console.log('[Offline] Retry timer — pending:', queueRef.current.length, '— retrying sync...');
+        syncQueue();
+      }
+    }, RETRY_INTERVAL_MS);
+    return () => clearInterval(id);
+  }, [isOnline, queue.length, syncQueue]);
+
+  useEffect(() => {
+    const handleVisibility = () => {
+      if (document.visibilityState !== 'visible') return;
+      if (!isOnlineRef.current || !canSync()) return;
+      const sinceLast = Date.now() - lastSyncAtRef.current;
+      if (queueRef.current.length === 0 && sinceLast < FOREGROUND_COOLDOWN_MS) {
+        console.log('[Offline] Tab foregrounded — sync throttled, last sync', Math.round(sinceLast / 1000), 's ago');
+        return;
+      }
+      console.log('[Offline] Tab foregrounded — syncing pending + pulling...');
+      syncQueue();
+    };
+    document.addEventListener('visibilitychange', handleVisibility);
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibility);
+    };
+  }, [syncQueue]);
+
+  return (
+    <OfflineContext.Provider value={{
+      isOnline,
+      setIsOnline: setOnlineBoth,
+      queue,
+      addSaleToQueue,
+      addInventoryToQueue,
+      addCustomerToQueue,
+      addExpenseToQueue,
+      addDebtorPaymentToQueue,
+      cancelPendingRecords,
+      syncQueue,
+      refreshQueue,
+    }}>
+      {children}
+    </OfflineContext.Provider>
+  );
+};
+
+export const useOffline = () => useContext(OfflineContext);

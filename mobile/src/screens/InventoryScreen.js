@@ -1,4 +1,10 @@
 // mobile/src/screens/InventoryScreen.js
+// v4.1.0 — Delete item with pending sales: dialog warns, offers
+//          keep sales (M7.1 order: sales sync, then delete) or
+//          cancel item + pending sales before sync. Cancel only
+//          offered when every pending sale contains only this
+//          item. Temp cancel also removes pending inventory ops.
+//          Mirrors web Inventory v2.1.0.
 // v4.0.1 — M6: offline-first replica read + outbox delete.
 //          FIX vs v4.0.0: loadList no longer fetches /inventory?page=... directly.
 //          That endpoint is cached 30s server-side, so it overwrote the fresh
@@ -31,6 +37,43 @@ function itemOrigin(item) {
   }
   const cid = item?.client_id || item?.clientId || null;
   return { serverId: null, localId: cid ? `local_${cid}` : null, isTemp: true };
+}
+
+// v4.1.0 — pending sales / inventory ops touching this item.
+function findPendingForItem(queue, item) {
+  const { serverId, localId } = itemOrigin(item);
+  const matches = (inventoryId) =>
+    inventoryId != null &&
+    ((serverId != null && String(inventoryId) === String(serverId)) ||
+      (localId && String(inventoryId) === localId) ||
+      String(inventoryId) === String(item?.id));
+
+  const pendingSales = (queue || []).filter((q) => {
+    if (q._table !== 'pending_sales') return false;
+    const data = q.data || q;
+    const items = Array.isArray(data.items) ? data.items : [];
+    return items.some((it) => matches(it?.inventoryId));
+  });
+
+  const cancellable =
+    pendingSales.length > 0 &&
+    pendingSales.every((q) => {
+      const data = q.data || q;
+      const items = Array.isArray(data.items) ? data.items : [];
+      return items.length > 0 && items.every((it) => matches(it?.inventoryId));
+    });
+
+  const pendingInventory = (queue || []).filter((q) => {
+    if (q._table !== 'pending_inventory') return false;
+    const data = q.data || {};
+    const cid = item?.client_id || item?.clientId || null;
+    return (
+      (localId && (q.localId === localId || data.localId === localId)) ||
+      (cid && (data.clientId === cid || data.client_id === cid))
+    );
+  });
+
+  return { pendingSales, cancellable, pendingInventory };
 }
 
 async function computeReplicaSummary() {
@@ -73,7 +116,7 @@ async function computeReplicaSummary() {
 export const InventoryScreen = ({ navigation }) => {
   const { theme } = useTheme();
   const { isReadOnly, user } = useAuth();
-  const { isOnline, addInventoryToQueue } = useOffline();
+  const { isOnline, queue, addInventoryToQueue, cancelPendingRecords } = useOffline();
 
   const canEdit = user?.role !== 'CASHIER' && !isReadOnly;
 
@@ -209,48 +252,86 @@ export const InventoryScreen = ({ navigation }) => {
   const handleNextPage = () => setPage(prev => (prev < totalPages ? prev + 1 : prev));
   const handlePrevPage = () => setPage(prev => (prev > 1 ? prev - 1 : prev));
 
+  // Existing delete flow. Pending sales, if any, sync before DELETE (M7.1).
+  const performDelete = async (item) => {
+    const { serverId, localId, isTemp } = itemOrigin(item);
+    const db = await getDb();
+    try {
+      if (!isOnline || isTemp) {
+        await addInventoryToQueue({}, { op: 'DELETE', serverId, localId });
+        await db.runAsync('DELETE FROM inventory WHERE id = ?', [item.id]);
+        loadList(page, limit, debouncedSearch);
+        loadSummary();
+        return;
+      }
+      try {
+        await api.delete(`/inventory/${item.id}`);
+        await db.runAsync('DELETE FROM inventory WHERE id = ?', [item.id]);
+        loadList(page, limit, debouncedSearch);
+        loadSummary();
+      } catch (networkError) {
+        if (!networkError.response) {
+          await addInventoryToQueue({}, { op: 'DELETE', serverId, localId });
+          await db.runAsync('DELETE FROM inventory WHERE id = ?', [item.id]);
+          loadList(page, limit, debouncedSearch);
+          loadSummary();
+          return;
+        }
+        throw networkError;
+      }
+    } catch (error) {
+      Alert.alert('Error', error.response?.data?.message || 'Failed to delete item');
+    }
+  };
+
+  const handleDeleteCancelSales = async (item, pending) => {
+    const { isTemp } = itemOrigin(item);
+    const db = await getDb();
+    try {
+      await cancelPendingRecords({
+        pending_sales: pending.pendingSales.map((q) => q.id),
+        ...(isTemp
+          ? { pending_inventory: pending.pendingInventory.map((q) => q.id) }
+          : {}),
+      });
+      if (isTemp) {
+        await db.runAsync('DELETE FROM inventory WHERE id = ?', [item.id]);
+        loadList(page, limit, debouncedSearch);
+        loadSummary();
+        Alert.alert('Cancelled', 'Item and pending sale(s) cancelled. Nothing will sync.');
+        return;
+      }
+      await performDelete(item);
+    } catch (error) {
+      Alert.alert('Error', error?.message || 'Failed to cancel pending sales');
+    }
+  };
+
   const handleDelete = (item) => {
-    Alert.alert(
-      'Delete Item',
-      `Are you sure you want to permanently delete "${item.item_name}"? This action cannot be undone.`,
-      [
-        { text: 'Cancel', style: 'cancel' },
-        {
-          text: 'Delete',
-          style: 'destructive',
-          onPress: async () => {
-            const { serverId, localId, isTemp } = itemOrigin(item);
-            const db = await getDb();
-            try {
-              if (!isOnline || isTemp) {
-                await addInventoryToQueue({}, { op: 'DELETE', serverId, localId });
-                await db.runAsync('DELETE FROM inventory WHERE id = ?', [item.id]);
-                loadList(page, limit, debouncedSearch);
-                loadSummary();
-                return;
-              }
-              try {
-                await api.delete(`/inventory/${item.id}`);
-                await db.runAsync('DELETE FROM inventory WHERE id = ?', [item.id]);
-                loadList(page, limit, debouncedSearch);
-                loadSummary();
-              } catch (networkError) {
-                if (!networkError.response) {
-                  await addInventoryToQueue({}, { op: 'DELETE', serverId, localId });
-                  await db.runAsync('DELETE FROM inventory WHERE id = ?', [item.id]);
-                  loadList(page, limit, debouncedSearch);
-                  loadSummary();
-                  return;
-                }
-                throw networkError;
-              }
-            } catch (error) {
-              Alert.alert('Error', error.response?.data?.message || 'Failed to delete item');
-            }
-          },
-        },
-      ]
-    );
+    const pending = findPendingForItem(queue, item);
+    const count = pending.pendingSales.length;
+    const message =
+      count === 0
+        ? `Are you sure you want to permanently delete "${item.item_name}"? This action cannot be undone.`
+        : pending.cancellable
+          ? `"${item.item_name}" has ${count} pending sale${count === 1 ? '' : 's'} not yet synced. Keep them and they will sync before the item is deleted, or cancel them with the item.`
+          : `"${item.item_name}" is in ${count} pending sale${count === 1 ? '' : 's'} with other items, so those sales cannot be cancelled here. They will sync before the item is deleted.`;
+
+    const buttons = [{ text: 'Cancel', style: 'cancel' }];
+    if (pending.cancellable) {
+      buttons.push({
+        text: `Delete + cancel ${count} sale${count === 1 ? '' : 's'}`,
+        style: 'destructive',
+        onPress: () => handleDeleteCancelSales(item, pending),
+      });
+    }
+    buttons.push({
+      text: count > 0 ? 'Delete, keep sales' : 'Delete',
+      style: 'destructive',
+      onPress: () => performDelete(item),
+    });
+
+    Alert.alert('Delete Item', message, buttons);
   };
 
   const filteredInventory = useMemo(() => {

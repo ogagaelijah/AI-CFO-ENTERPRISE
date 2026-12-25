@@ -1,9 +1,16 @@
 // frontend/src/components/Inventory/InventorySummary.jsx
+// v1.1.0 — Money exact 2 decimals, tabular-nums. Guards missing summary.
+//          Value size responsive so long amounts do not overflow card.
+// v1.0.0 — Initial.
+
 import { Package, DollarSign, TrendingUp, AlertTriangle } from 'lucide-react';
 
-const InventorySummary = ({ summary }) => {
+const InventorySummary = ({ summary = {} }) => {
   const formatCurrency = (amount) => {
-    return `₦${(amount || 0).toLocaleString()}`;
+    return `₦${Number(amount || 0).toLocaleString(undefined, {
+      minimumFractionDigits: 2,
+      maximumFractionDigits: 2,
+    })}`;
   };
 
   const cards = [
@@ -59,7 +66,9 @@ const InventorySummary = ({ summary }) => {
             <div className="flex items-center justify-between">
               <div>
                 <p className="text-sm font-medium opacity-80">{card.title}</p>
-                <p className="text-2xl font-bold mt-1">{card.value}</p>
+                <p className="text-xl sm:text-2xl font-bold mt-1 tabular-nums whitespace-nowrap">
+                  {card.value}
+                </p>
               </div>
               <Icon className={`w-8 h-8 ${iconColors[card.color]}`} />
             </div>

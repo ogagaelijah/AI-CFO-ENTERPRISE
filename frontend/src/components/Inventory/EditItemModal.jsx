@@ -1,4 +1,6 @@
 // frontend/src/components/Inventory/EditItemModal.jsx
+// v3.5.0 — Money exact 2 decimals, tabular-nums. FIX reorder_level ?? 5
+//          (0 = never warn, was reset to 5). Profit NaN guard.
 // v3.4.1-prod — Matches AddStockModal v3.4.1.
 //               - Adds Pack, Box, Bottle, Crate. Fixes Piece / Roll label.
 //               - Adds pack validation: name, multiplier > 0, no duplicate, no pack == base.
@@ -10,6 +12,12 @@ import { X, Plus, Trash2 } from 'lucide-react';
 import { useWriteGuard } from '../../hooks/useWriteGuard';
 import ReadOnlyBanner from '../common/ReadOnlyBanner';
 import CommentSection from '../Comments/CommentSection';
+
+const formatMoney = (value) =>
+  `₦${Number(value || 0).toLocaleString(undefined, {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  })}`;
 
 const EditItemModal = ({ isOpen, item, onClose, onSubmit }) => {
   const { canWrite, guardMessage } = useWriteGuard();
@@ -32,9 +40,9 @@ const EditItemModal = ({ isOpen, item, onClose, onSubmit }) => {
       setOriginalBaseUnit(base);
       setFormData({
         itemName: item.item_name || '',
-        costPrice: item.cost_price || 0,
-        sellingPrice: item.selling_price || 0,
-        reorderLevel: item.reorder_level || 5,
+        costPrice: item.cost_price ?? 0,
+        sellingPrice: item.selling_price ?? 0,
+        reorderLevel: item.reorder_level ?? 5,
         baseUnit: base,
         packs: (item.packs || []).map(p => ({
           packName: p.pack_name || p.packName || '',
@@ -91,7 +99,6 @@ const EditItemModal = ({ isOpen, item, onClose, onSubmit }) => {
       return;
     }
 
-    // ★ FIXED v3.4.1: Pack validation — same as AddStockModal.
     const seen = new Set();
     for (const p of formData.packs) {
       const name = String(p.packName || '').trim();
@@ -136,8 +143,10 @@ const EditItemModal = ({ isOpen, item, onClose, onSubmit }) => {
     onClose();
   };
 
-  const profit = parseFloat(formData.sellingPrice) - parseFloat(formData.costPrice);
-  const margin = parseFloat(formData.costPrice) > 0 ? (profit / parseFloat(formData.costPrice) * 100).toFixed(1) : 0;
+  const costNum = parseFloat(formData.costPrice) || 0;
+  const sellingNum = parseFloat(formData.sellingPrice) || 0;
+  const profit = sellingNum - costNum;
+  const margin = costNum > 0 ? (profit / costNum * 100).toFixed(1) : 0;
   const baseChanged = formData.baseUnit !== originalBaseUnit;
 
   return (
@@ -184,7 +193,7 @@ const EditItemModal = ({ isOpen, item, onClose, onSubmit }) => {
               <option value="Crate">Crate</option>
             </select>
             {baseChanged && (
-              <p className="text-xs text-amber-600 dark:text-amber-400 mt-1 font-medium">
+              <p className="text-xs text-amber-600 dark:text-amber-400 mt-1 font-medium tabular-nums">
                 ⚠️ Base changed from {originalBaseUnit} to {formData.baseUnit}. Current stock {item.quantity} will now mean {item.quantity} {formData.baseUnit}s. Only change this if you understand the conversion.
               </p>
             )}
@@ -193,11 +202,11 @@ const EditItemModal = ({ isOpen, item, onClose, onSubmit }) => {
           <div className="grid grid-cols-2 gap-4">
             <div>
               <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">Cost Price / {formData.baseUnit}</label>
-              <input type="number" name="costPrice" value={formData.costPrice} onChange={handleChange} className="w-full px-3 py-2 border rounded-lg dark:bg-gray-700 dark:text-white dark:border-gray-600" min="0" step="any" />
+              <input type="number" name="costPrice" value={formData.costPrice} onChange={handleChange} className="w-full px-3 py-2 border rounded-lg dark:bg-gray-700 dark:text-white dark:border-gray-600 tabular-nums" min="0" step="any" />
             </div>
             <div>
               <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">Selling Price / {formData.baseUnit}</label>
-              <input type="number" name="sellingPrice" value={formData.sellingPrice} onChange={handleChange} className="w-full px-3 py-2 border rounded-lg dark:bg-gray-700 dark:text-white dark:border-gray-600" min="0" step="any" />
+              <input type="number" name="sellingPrice" value={formData.sellingPrice} onChange={handleChange} className="w-full px-3 py-2 border rounded-lg dark:bg-gray-700 dark:text-white dark:border-gray-600 tabular-nums" min="0" step="any" />
             </div>
           </div>
 
@@ -226,7 +235,7 @@ const EditItemModal = ({ isOpen, item, onClose, onSubmit }) => {
                     placeholder="Qty"
                     value={pack.multiplier}
                     onChange={(e) => handlePackChange(index, 'multiplier', e.target.value)}
-                    className="w-full px-2 py-1.5 text-sm border rounded dark:bg-slate-800 dark:border-slate-600 dark:text-white"
+                    className="w-full px-2 py-1.5 text-sm border rounded dark:bg-slate-800 dark:border-slate-600 dark:text-white tabular-nums"
                     step="any"
                   />
                 </div>
@@ -236,7 +245,7 @@ const EditItemModal = ({ isOpen, item, onClose, onSubmit }) => {
                     placeholder="Price ₦"
                     value={pack.sellingPrice}
                     onChange={(e) => handlePackChange(index, 'sellingPrice', e.target.value)}
-                    className="w-full px-2 py-1.5 text-sm border rounded dark:bg-slate-800 dark:border-slate-600 dark:text-white"
+                    className="w-full px-2 py-1.5 text-sm border rounded dark:bg-slate-800 dark:border-slate-600 dark:text-white tabular-nums"
                     step="any"
                   />
                 </div>
@@ -257,13 +266,13 @@ const EditItemModal = ({ isOpen, item, onClose, onSubmit }) => {
 
           <div>
             <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">Reorder Level</label>
-            <input type="number" name="reorderLevel" value={formData.reorderLevel} onChange={handleChange} className="w-full px-3 py-2 border rounded-lg dark:bg-gray-700 dark:text-white dark:border-gray-600" min="0" step="any" />
+            <input type="number" name="reorderLevel" value={formData.reorderLevel} onChange={handleChange} className="w-full px-3 py-2 border rounded-lg dark:bg-gray-700 dark:text-white dark:border-gray-600 tabular-nums" min="0" step="any" />
           </div>
 
           {profit > 0 && (
-            <div className="bg-green-50 dark:bg-green-900/20 p-3 rounded-lg text-sm">
+            <div className="bg-green-50 dark:bg-green-900/20 p-3 rounded-lg text-sm tabular-nums">
               <p className="text-green-700 dark:text-green-400">
-                Profit per {formData.baseUnit}: ₦{profit.toLocaleString()} ({margin}% margin)
+                Profit per {formData.baseUnit}: {formatMoney(profit)} ({margin}% margin)
               </p>
             </div>
           )}

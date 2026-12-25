@@ -1,4 +1,7 @@
 // mobile/src/db/localDB.js
+// v3.1.0 — removePendingRecords(table, ids): cancels PENDING (synced=0)
+//          queue records only. Mirrors web localDB v2.1.0. Used by
+//          delete item + pending sales. Synced/failed never removed.
 // v3.0.3 — M7.2: REAL FAILED STATE — fixes stuck banner.
 //          - markAsSyncFailed: synced = 2 (FAILED), NOT 0.
 //            BEFORE: failed stayed synced=0 → refreshQueue kept showing it
@@ -205,6 +208,26 @@ export const removeSyncedRecords = async (tableName) => {
   const db = await getDb();
   const table = assertTable(tableName);
   await db.runAsync(`DELETE FROM ${table} WHERE synced = 1`);
+};
+
+/**
+ * Cancel PENDING (synced = 0) records by id. Returns count removed.
+ * Synced (1) and failed (2) records are never touched.
+ * Mirrors web localDB removePendingRecords.
+ */
+export const removePendingRecords = async (tableName, ids = []) => {
+  const wanted = [...new Set((ids || []).filter((id) => id != null))];
+  if (wanted.length === 0) return 0;
+  const db = await getDb();
+  const table = assertTable(tableName);
+  const placeholders = wanted.map(() => '?').join(', ');
+  const result = await db.runAsync(
+    `DELETE FROM ${table} WHERE synced = 0 AND id IN (${placeholders})`,
+    wanted
+  );
+  const removed = result?.changes ?? 0;
+  console.log(`[localDB] Cancelled ${removed} pending ${table} record(s)`);
+  return removed;
 };
 
 export { generateUUID };
