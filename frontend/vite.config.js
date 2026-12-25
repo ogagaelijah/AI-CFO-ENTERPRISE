@@ -1,4 +1,9 @@
 // frontend/vite.config.js
+// v1.6.0 — Adds navigateFallback so offline refresh/navigation to /sales, /inventory etc.
+//          serves cached index.html instead of hitting the network.
+//          Raises maximumFileSizeToCacheInBytes to 5 MiB: default 2 MiB silently
+//          excluded large route/vendor chunks from precache, breaking offline lazy loads.
+//          Adds explicit injectRegister: 'auto'.
 // v1.5.1 — Adds clientsClaim, skipWaiting, cleanupOutdatedCaches so autoUpdate SW takes over immediately.
 // v1.5.0 — Adds VitePWA plugin, autoUpdate service worker, and runtime caching for fonts/images.
 // v1.4.0 — Removes catch-all vendor rule to allow Vite to naturally split chunks by route.
@@ -16,6 +21,7 @@ export default defineConfig({
     react(),
     VitePWA({
       registerType: 'autoUpdate',
+      injectRegister: 'auto',
       includeAssets: ['favicon.ico', 'apple-touch-icon-180x180.png', 'favicon.svg'],
       manifest: false, // We already created our own manifest.json in the public folder
       workbox: {
@@ -23,6 +29,17 @@ export default defineConfig({
         skipWaiting: true,
         cleanupOutdatedCaches: true,
         globPatterns: ['**/*.{js,css,html,ico,png,svg,woff2}'],
+
+        // ★ FIXED v1.6.0: SPA offline navigation/refresh — serve cached
+        // index.html for all navigations, except API calls.
+        navigateFallback: '/index.html',
+        navigateFallbackDenylist: [/^\/api\//],
+
+        // ★ FIXED v1.6.0: Default limit is 2 MiB. Chunks larger than that
+        // were silently excluded from precache, so their lazy route
+        // import failed offline.
+        maximumFileSizeToCacheInBytes: 5 * 1024 * 1024,
+
         runtimeCaching: [
           {
             // Cache Google Fonts CSS

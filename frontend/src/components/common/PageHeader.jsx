@@ -1,4 +1,5 @@
 // frontend/src/components/common/PageHeader.jsx
+// v1.1.0 — note prop: small line under subtitle, aligned with title.
 // v1.0.0-prod — Reusable page header with back button
 
 import { useNavigate } from 'react-router-dom';
@@ -7,17 +8,16 @@ import { ArrowLeft } from 'lucide-react';
 const PageHeader = ({
   title,
   subtitle = null,
-  actions = null,        // optional JSX to render on the right (buttons)
-  showBack = true,       // hide if you want a page without back button
-  onBack = null,         // override default navigate(-1)
-  backFallback = '/dashboard',  // where to go if there's no history
+  note = null,
+  actions = null,
+  showBack = true,
+  onBack = null,
+  backFallback = '/dashboard',
 }) => {
   const navigate = useNavigate();
 
   const handleBack = () => {
     if (onBack) return onBack();
-
-    // If there's real history, go back; otherwise use fallback
     if (window.history.length > 2) {
       navigate(-1);
     } else {
@@ -47,6 +47,11 @@ const PageHeader = ({
             {subtitle && (
               <p className="text-sm text-gray-500 dark:text-gray-400 mt-0.5 truncate">
                 {subtitle}
+              </p>
+            )}
+            {note && (
+              <p className="text-xs text-gray-400 dark:text-gray-500 mt-1">
+                {note}
               </p>
             )}
           </div>

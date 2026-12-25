@@ -1,4 +1,8 @@
 // mobile/src/context/OfflineContext.js
+// v4.2.0 — cancelPendingRecords({ table: [ids] }): cancels PENDING
+//          queue records (synced=0 only, enforced in localDB) and
+//          refreshes queue. Mirrors web OfflineContext v1.1.0.
+//          For delete item + pending sales flow.
 // v4.1.2 — M7: pending_debtor_payments queue + pullDebtors.
 //          - PENDING_TABLES += 'pending_debtor_payments' (queue aggregate / banner / retry).
 //          - addDebtorPaymentToQueue(data, meta) — like addSaleToQueue, for offline
@@ -13,7 +17,7 @@
 import React, { createContext, useState, useContext, useEffect, useCallback, useRef } from 'react';
 import { AppState } from 'react-native';
 import NetInfo from '@react-native-community/netinfo';
-import { addLocalRecord, getAllRecords, migrateLegacyQueue } from '../db/localDB';
+import { addLocalRecord, getAllRecords, migrateLegacyQueue, removePendingRecords } from '../db/localDB';
 import { syncPendingData } from '../services/syncService';
 import { pullInventory, pullCustomers, pullSales, pullDebtors } from '../db/replicaRepository';
 
@@ -104,6 +108,23 @@ export const OfflineProvider = ({ children }) => {
     await refreshQueue();
     return record;
   };
+
+  /**
+   * Cancel not-yet-synced queue records.
+   * Usage: cancelPendingRecords({ pending_sales: [id1],
+   *                               pending_inventory: [id2] })
+   * localDB enforces synced=0. Returns total removed.
+   */
+  const cancelPendingRecords = useCallback(async (byTable = {}) => {
+    let removed = 0;
+    for (const [table, ids] of Object.entries(byTable || {})) {
+      if (!PENDING_TABLES.includes(table)) continue;
+      if (!Array.isArray(ids) || ids.length === 0) continue;
+      removed += await removePendingRecords(table, ids);
+    }
+    await refreshQueue();
+    return removed;
+  }, [refreshQueue]);
 
   // ★ v4.1.1: push then pull ALL replicas (now incl. debtors).
   const syncQueue = useCallback(async () => {
@@ -203,6 +224,7 @@ export const OfflineProvider = ({ children }) => {
       addInventoryToQueue,
       addCustomerToQueue,
       addDebtorPaymentToQueue,
+      cancelPendingRecords,
       syncQueue,
       refreshQueue,
     }}>

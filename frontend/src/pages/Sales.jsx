@@ -1,37 +1,114 @@
 // frontend/src/pages/Sales.jsx
-// v1.5.2-prod — Strips all frontend math (totalCost, totalRevenue, totalProfit, costPrice, unitMultiplier) from payload.
-//               Backend owns 100% of calculations. Frontend sends only intent + editable sellingPrice override.
-//               FIX v1.5.1: sellingPrice empty → null (use DB list price), NOT 0 (free sale).
-//               FIX v1.5.2: PARTIAL amount must be < total. PARTIAL + full amount blocked (was allowing PARTIAL with 0 balance).
+// v2.0.5 — pending sale detail: queue _displayItems with costPrice,
+//          sellingPrice, soldUnit, unitMultiplier (display only,
+//          _-prefixed so stripped on sync). Fixes pending detail
+//          showing unit cost 0 / inflated profit.
+// v2.0.4 — money columns: exact 2 decimals, tabular-nums, nowrap.
+// v2.0.3 — append-only note via PageHeader note prop (aligned with title).
+// v2.0.2 — saleFormKey remount resets form after completed sale; dueDays sent.
+// v2.0.1 — display totals _-prefixed (stripped on sync); clean queue items;
+//          optimistic stock decrement; re-read on pending clear; append-only note.
+// v2.0.0 — Phase M6-W: offline-first replica-backed Sales.
+//          - Read: replica-first + pendingSales merge.
+//          - Writes: online → POST + upsert; offline → queue + optimistic.
+//          - Preserves v1.5.2: backend math; sellingPrice null = list price;
+//            PARTIAL < total; clientId idempotency. Sales append-only.
 
-import { useState, useMemo } from 'react';
+import { useState, useMemo, useEffect, useCallback, useRef } from 'react';
 import { useAuth } from '../context/AuthContext';
+import { useOffline } from '../context/OfflineContext';
 import api from '../services/api';
+import { db } from '../db/localDB';
+import { getSalesHistoryFromReplica, getSaleDetailFromReplica } from '../db/replicaRepository';
+import { pullAllReplicas } from '../db/replicaSync';
 import { Plus, Search, X } from 'lucide-react';
 import PageHeader from '../components/common/PageHeader';
 import Pagination from '../components/common/Pagination';
-import usePaginatedApi from '../hooks/usePaginatedApi';
 import RecordSaleModal from '../components/Sales/RecordSaleModal';
 import SaleDetailModal from '../components/Sales/SaleDetailModal';
 import ConfirmModal from '../components/Sales/ConfirmModal';
 import PartialPaymentModal from '../components/Sales/PartialPaymentModal';
 
+const DEFAULT_LIMIT = 10;
+
+const formatMoney = (value) =>
+  `₦${Number(value || 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+
+const makeUUID = () =>
+  (typeof crypto !== 'undefined' && crypto.randomUUID)
+    ? crypto.randomUUID()
+    : 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (c) => {
+        const r = (Math.random() * 16) | 0;
+        return (c === 'x' ? r : (r & 0x3) | 0x8).toString(16);
+      });
+
+const upsertSaleReplica = async (sale) => {
+  if (!sale || sale.id == null) return;
+  await db.salesHistory.put({
+    id: sale.id,
+    client_id: sale.client_id ?? sale.clientId ?? null,
+    business_id: sale.business_id ?? null,
+    customer_name: sale.customer_name ?? null,
+    customer_id: sale.customer_id ?? null,
+    customer_type: sale.customer_type ?? 'CUSTOMER',
+    item_name: sale.item_name ?? '',
+    items: Array.isArray(sale.items) ? sale.items : [],
+    quantity: Number(sale.quantity) || 0,
+    unit_price: Number(sale.unit_price) || 0,
+    total_price: Number(sale.total_price) || 0,
+    unit_cost: Number(sale.unit_cost) || 0,
+    cogs: Number(sale.cogs) || 0,
+    gross_profit: Number(sale.gross_profit) || 0,
+    margin_percentage: Number(sale.margin_percentage) || 0,
+    amount_paid: Number(sale.amount_paid) || 0,
+    balance_remaining: Number(sale.balance_remaining) || 0,
+    payment_status: sale.payment_status ?? 'UNPAID',
+    sale_date: sale.sale_date ?? null,
+    invoice_no: sale.invoice_no ?? null,
+    notes: sale.notes ?? null,
+    base_qty: Number(sale.base_qty) || 0,
+    sold_unit: sale.sold_unit ?? 'Piece',
+    unit_multiplier: Number(sale.unit_multiplier) || 1,
+    updated_at: sale.updated_at ?? new Date().toISOString(),
+  });
+};
+
+// Optimistic local stock preview only. Backend decrements for real on sync.
+const decrementReplicaStock = async (confirmItems) => {
+  const byRef = new Map();
+  for (const it of confirmItems || []) {
+    if (it.inventoryId == null) continue;
+    const baseQty = (Number(it.quantity) || 0) * (Number(it.unitMultiplier) || 1);
+    byRef.set(String(it.inventoryId), (byRef.get(String(it.inventoryId)) || 0) + baseQty);
+  }
+  for (const [ref, baseQty] of byRef.entries()) {
+    let row = null;
+    if (ref.startsWith('local_')) {
+      const rows = await db.inventory.where('client_id').equals(ref.slice(6)).toArray();
+      row = rows?.[0] || null;
+    } else {
+      row = await db.inventory.get(Number(ref) || ref) || await db.inventory.get(ref);
+    }
+    if (row) {
+      await db.inventory.put({
+        ...row,
+        quantity: Math.max(0, (Number(row.quantity) || 0) - baseQty),
+        updated_at: new Date().toISOString(),
+      });
+    }
+  }
+};
+
 const Sales = () => {
   const { user } = useAuth();
+  const { isOnline, queue, syncQueue, addSaleToQueue } = useOffline();
+
   const [searchQuery, setSearchQuery] = useState('');
-
-  const {
-    items: sales,
-    pagination,
-    isLoading,
-    isInitialLoading,
-    error: loadError,
-    goToPage,
-    setLimit,
-    currentLimit,
-    refresh,
-  } = usePaginatedApi('/sales', { itemKey: 'sales', initialLimit: 10 });
-
+  const [page, setPage] = useState(1);
+  const [limit, setLimit] = useState(DEFAULT_LIMIT);
+  const [replicaSales, setReplicaSales] = useState([]);
+  const [hasLoadedOnce, setHasLoadedOnce] = useState(false);
+  const [loadError, setLoadError] = useState('');
   const [showModal, setShowModal] = useState(false);
   const [showDetailModal, setShowDetailModal] = useState(false);
   const [showConfirmModal, setShowConfirmModal] = useState(false);
@@ -44,36 +121,125 @@ const Sales = () => {
   const [totalRevenue, setTotalRevenue] = useState(0);
   const [error, setError] = useState('');
   const [success, setSuccess] = useState('');
+  const [saleFormKey, setSaleFormKey] = useState(0);
+  const isOnlineRef = useRef(isOnline);
+  isOnlineRef.current = isOnline;
+
+  useEffect(() => {
+    if (!success) return;
+    const t = setTimeout(() => setSuccess(''), 4000);
+    return () => clearTimeout(t);
+  }, [success]);
+
+  const readReplica = useCallback(async () => {
+    try {
+      const res = await getSalesHistoryFromReplica({ page: 1, limit: 5000 });
+      setReplicaSales(res.sales || []);
+      setLoadError('');
+    } catch (e) {
+      setLoadError(e?.message || 'Failed to read sales');
+    } finally {
+      setHasLoadedOnce(true);
+    }
+  }, []);
+
+  const refresh = useCallback(async () => {
+    if (isOnlineRef.current) {
+      try { await pullAllReplicas(); } catch (e) { console.error('[Sales] pull failed:', e?.message); }
+    }
+    await readReplica();
+  }, [readReplica]);
+
+  useEffect(() => {
+    let alive = true;
+    (async () => {
+      await readReplica();
+      if (alive && isOnlineRef.current) {
+        try { await pullAllReplicas(); } catch (e) { console.error('[Sales] pull failed:', e?.message); }
+        if (alive) await readReplica();
+      }
+    })();
+    return () => { alive = false; };
+  }, [readReplica]);
+
+  const pendingSales = useMemo(
+    () => (queue || []).filter(q => q._table === 'pendingSales').map(q => {
+      const d = q.data || q;
+      return {
+        ...d,
+        id: `pending-${q.id}`,
+        _pending: true,
+        _createdAt: q.createdAt,
+        _displayTotal: d._displayTotal ?? d.totalRevenue ?? 0,
+        _displayItems: d._displayItems || d.items || [],
+        _clientId: d.clientId || q.id,
+        invoice_no: 'pending',
+        sale_date: d.saleDate || d.date || q.createdAt || new Date().toISOString(),
+        payment_status: d.paymentStatus || 'UNPAID',
+        customer_name: d.customerName || 'Walk-in',
+        gross_profit: d._displayProfit ?? d.totalProfit ?? 0,
+        total_price: d._displayTotal ?? d.totalRevenue ?? 0,
+        item_name: (d.items || []).map(i => i.name).join(', '),
+      };
+    }),
+    [queue]
+  );
+
+  const prevPendingRef = useRef(0);
+  useEffect(() => {
+    if (prevPendingRef.current > 0 && pendingSales.length === 0) refresh();
+    prevPendingRef.current = pendingSales.length;
+  }, [pendingSales.length, refresh]);
+
+  const allSales = useMemo(() => [...pendingSales, ...replicaSales], [pendingSales, replicaSales]);
 
   const filteredSales = useMemo(() => {
-    if (!searchQuery.trim()) return sales;
+    if (!searchQuery.trim()) return allSales;
     const q = searchQuery.toLowerCase();
-    return sales.filter(
-      (sale) =>
-        (sale.customer_name || sale.customerName || '').toLowerCase().includes(q) ||
-        (sale.item_name || '').toLowerCase().includes(q) ||
-        (sale.invoice_no || sale.invoiceNo || '').toLowerCase().includes(q)
+    return allSales.filter((sale) =>
+      (sale.customer_name || sale.customerName || '').toLowerCase().includes(q) ||
+      (sale.item_name || '').toLowerCase().includes(q) ||
+      (sale.invoice_no || sale.invoiceNo || '').toLowerCase().includes(q)
     );
-  }, [sales, searchQuery]);
+  }, [allSales, searchQuery]);
 
-  const fetchSaleDetail = async (saleId) => {
+  const total = filteredSales.length;
+  const totalPages = Math.max(1, Math.ceil(total / limit));
+  const safePage = Math.min(page, totalPages);
+  const pageRows = filteredSales.slice((safePage - 1) * limit, safePage * limit);
+  const pagination = { page: safePage, limit, total, totalPages, hasNext: safePage < totalPages, hasPrev: safePage > 1 };
+  const goToPage = (p) => setPage(Math.max(1, p));
+  const setPageLimit = (l) => { setLimit(l); setPage(1); };
+
+  const fetchSaleDetail = async (sale) => {
     setSelectedSale(null);
     setIsLoadingDetail(true);
     setShowDetailModal(true);
-
     try {
-      const response = await api.get(`/sales/${saleId}`);
-      const saleData = response.data?.data || response.data;
-
-      if (saleData.items && typeof saleData.items === 'string') {
-        try { saleData.items = JSON.parse(saleData.items); } catch (e) { saleData.items = []; }
+      if (sale._pending) {
+        setSelectedSale({
+          ...sale,
+          id: sale._clientId,
+          items: sale._displayItems,
+          invoice_no: 'pending',
+          total_price: sale._displayTotal,
+        });
+        return;
       }
-
-      setSelectedSale(saleData);
-    } catch (error) {
-      console.error('❌ Error fetching sale detail:', error);
-      setError('Failed to load sale details');
-      setShowDetailModal(false);
+      if (isOnlineRef.current) {
+        try {
+          const response = await api.get(`/sales/${sale.id}`);
+          const saleData = response.data?.data || response.data;
+          if (saleData.items && typeof saleData.items === 'string') {
+            try { saleData.items = JSON.parse(saleData.items); } catch { saleData.items = []; }
+          }
+          setSelectedSale(saleData);
+          return;
+        } catch { /* fall through to replica */ }
+      }
+      const cached = await getSaleDetailFromReplica(sale.id);
+      if (cached) setSelectedSale(cached);
+      else { setError('Failed to load sale details'); setShowDetailModal(false); }
     } finally {
       setIsLoadingDetail(false);
     }
@@ -83,50 +249,84 @@ const Sales = () => {
     if (isSubmitting) return;
     const data = confirmData;
     if (!data) return;
-
     setIsSubmitting(true);
-
     try {
-      // ★ FIXED: Only send raw intent. Backend calculates all totals.
-      // sellingPrice: null = use DB list price. Number = discount override (0 only if user typed 0 for free promo).
-      // NO costPrice, NO unitMultiplier, NO totalCost / totalRevenue / totalProfit.
+      const clientId = makeUUID();
       const saleData = {
         customerName: data.customerName.trim(),
-        customerPhone: data.customerPhone.trim(),
+        customerPhone: (data.customerPhone || '').trim(),
         items: data.items.map(item => ({
           name: item.name.trim(),
           quantity: parseFloat(item.quantity) || 1,
           sellingPrice: (item.sellingPrice === '' || item.sellingPrice === null || item.sellingPrice === undefined)
-            ? null
-            : parseFloat(item.sellingPrice),
+            ? null : parseFloat(item.sellingPrice),
           inventoryId: item.inventoryId || null,
           soldUnit: item.soldUnit || 'Piece',
         })),
         paymentStatus: data.paymentStatus,
         saleDate: data.date,
-        notes: data.notes.trim(),
+        notes: (data.notes || '').trim(),
         businessId: user?.businessId || user?.id,
         skipInventory: data.skipInventory || false,
         amountPaid: data.amountPaid || 0,
+        dueDays: data.dueDays ?? 3,
+        clientId,
       };
 
-      await api.post('/sales', saleData);
-      setSuccess(`✅ Sale recorded successfully! Payment: ${saleData.paymentStatus}`);
+      const hasTempItem = saleData.items.some(it => typeof it.inventoryId === 'string' && it.inventoryId.startsWith('local_'));
 
+      if (isOnlineRef.current && !hasTempItem) {
+        try {
+          const response = await api.post('/sales', saleData);
+          const saved = response.data?.data;
+          if (saved?.id != null) await upsertSaleReplica(saved);
+          setSuccess(`✅ Sale recorded successfully! Payment: ${saleData.paymentStatus}`);
+          setShowConfirmModal(false);
+          setShowPartialModal(false);
+          setConfirmData(null);
+          setPartialAmount('');
+          setSaleFormKey(k => k + 1);
+          await refresh();
+          return;
+        } catch (err) {
+          if (err?.response) {
+            setError(err.response?.data?.message || 'Failed to record sale');
+            return;
+          }
+        }
+      }
+
+      await addSaleToQueue({
+        ...saleData,
+        _displayTotal: data.totalRevenue || 0,
+        _displayProfit: data.totalProfit || 0,
+        _displayItems: (data.items || []).map(item => ({
+          name: item.name.trim(),
+          quantity: parseFloat(item.quantity) || 1,
+          sellingPrice: (item.sellingPrice === '' || item.sellingPrice === null || item.sellingPrice === undefined)
+            ? null : parseFloat(item.sellingPrice),
+          costPrice: parseFloat(item.costPrice) || 0,
+          inventoryId: item.inventoryId || null,
+          soldUnit: item.soldUnit || 'Piece',
+          unitMultiplier: Number(item.unitMultiplier) || 1,
+        })),
+      });
+      if (!saleData.skipInventory) await decrementReplicaStock(data.items);
+      setSuccess('Saved offline — will sync when online.');
       setShowConfirmModal(false);
       setShowPartialModal(false);
       setConfirmData(null);
       setPartialAmount('');
-      refresh();
-    } catch (error) {
-      console.error('❌ Error recording sale:', error);
-      setError(error.response?.data?.message || 'Failed to record sale');
+      setSaleFormKey(k => k + 1);
+      await readReplica();
+    } catch (err) {
+      setError(err?.message || 'Failed to record sale');
     } finally {
       setIsSubmitting(false);
     }
   };
 
-  if (isInitialLoading) {
+  if (!hasLoadedOnce) {
     return (
       <div className="flex items-center justify-center min-h-[400px]">
         <div className="text-center">
@@ -138,42 +338,54 @@ const Sales = () => {
   }
 
   const displayError = error || loadError;
+  const pendingCount = pendingSales.length;
 
   return (
     <div className="space-y-6">
       <PageHeader
         title="Sales"
         subtitle="Track sales, revenue and profit"
+        note="Sales are final and cannot be edited or deleted."
         actions={
-          <button
-            onClick={() => { setShowModal(true); setError(''); setSuccess(''); }}
-            className="flex items-center space-x-2 px-4 py-2 bg-primary-600 hover:bg-primary-700 text-white rounded-lg transition"
-          >
-            <Plus className="w-5 h-5" />
-            <span>Record Sale</span>
+          <button onClick={() => { setShowModal(true); setError(''); setSuccess(''); }}
+            className="flex items-center space-x-2 px-4 py-2 bg-primary-600 hover:bg-primary-700 text-white rounded-lg transition">
+            <Plus className="w-5 h-5" /><span>Record Sale</span>
           </button>
         }
       />
 
-      {displayError && <div className="bg-red-50 dark:bg-red-900/20 border border-red-200 dark:border-red-800 text-red-700 dark:text-red-400 px-4 py-3 rounded-lg">{displayError}</div>}
-      {success && <div className="bg-green-50 dark:bg-green-900/20 border border-green-200 dark:border-green-800 text-green-700 dark:text-green-400 px-4 py-3 rounded-lg">{success}</div>}
+      {(!isOnline || pendingCount > 0) && (
+        <div className="bg-amber-50 dark:bg-amber-900/20 border border-amber-200 dark:border-amber-800 text-amber-800 dark:text-amber-300 px-4 py-3 rounded-lg flex items-center justify-between">
+          <span>
+            {!isOnline ? 'Offline — showing saved sales.' : 'Pending sales waiting to sync.'}
+            {pendingCount > 0 && ` (${pendingCount} pending)`}
+          </span>
+          {isOnline && pendingCount > 0 && (
+            <button onClick={() => syncQueue()} className="px-3 py-1 text-sm font-medium bg-amber-600 hover:bg-amber-700 text-white rounded-lg">Sync now</button>
+          )}
+        </div>
+      )}
+
+      {displayError && (
+        <div className="bg-red-50 dark:bg-red-900/20 border border-red-200 dark:border-red-800 text-red-700 dark:text-red-400 px-4 py-3 rounded-lg flex items-center justify-between">
+          <span>{displayError}</span>
+          <button onClick={() => setError('')} className="text-red-500 hover:text-red-700">✕</button>
+        </div>
+      )}
+      {success && (
+        <div className="bg-green-50 dark:bg-green-900/20 border border-green-200 dark:border-green-800 text-green-700 dark:text-green-400 px-4 py-3 rounded-lg flex items-center justify-between">
+          <span>{success}</span>
+          <button onClick={() => setSuccess('')} className="text-green-500 hover:text-green-700">✕</button>
+        </div>
+      )}
 
       <div className="relative">
         <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-5 h-5 text-gray-400" />
-        <input
-          type="text"
-          placeholder="Search customer, item, or invoice on this page..."
-          value={searchQuery}
-          onChange={(e) => setSearchQuery(e.target.value)}
-          className="w-full pl-10 pr-10 py-2.5 border border-gray-300 dark:border-slate-600 rounded-lg bg-white dark:bg-slate-800 text-gray-900 dark:text-white focus:ring-2 focus:ring-primary-500 focus:border-transparent"
-        />
+        <input type="text" placeholder="Search customer, item, or invoice..."
+          value={searchQuery} onChange={(e) => { setSearchQuery(e.target.value); setPage(1); }}
+          className="w-full pl-10 pr-10 py-2.5 border border-gray-300 dark:border-slate-600 rounded-lg bg-white dark:bg-slate-800 text-gray-900 dark:text-white focus:ring-2 focus:ring-primary-500 focus:border-transparent" />
         {searchQuery && (
-          <button
-            onClick={() => setSearchQuery('')}
-            className="absolute right-3 top-1/2 -translate-y-1/2 text-gray-400 hover:text-gray-600"
-          >
-            <X className="w-5 h-5" />
-          </button>
+          <button onClick={() => setSearchQuery('')} className="absolute right-3 top-1/2 -translate-y-1/2 text-gray-400 hover:text-gray-600"><X className="w-5 h-5" /></button>
         )}
       </div>
 
@@ -185,134 +397,79 @@ const Sales = () => {
                 <th className="px-4 py-3 text-left text-xs font-medium text-gray-500 dark:text-gray-400 uppercase tracking-wider">Invoice</th>
                 <th className="px-4 py-3 text-left text-xs font-medium text-gray-500 dark:text-gray-400 uppercase tracking-wider">Customer</th>
                 <th className="px-4 py-3 text-left text-xs font-medium text-gray-500 dark:text-gray-400 uppercase tracking-wider">Date</th>
-                <th className="px-4 py-3 text-right text-xs font-medium text-gray-500 dark:text-gray-400 uppercase tracking-wider">Revenue</th>
-                <th className="px-4 py-3 text-right text-xs font-medium text-gray-500 dark:text-gray-400 uppercase tracking-wider">Profit</th>
+                <th className="px-4 py-3 text-right text-xs font-medium text-gray-500 dark:text-gray-400 uppercase tracking-wider whitespace-nowrap">Revenue</th>
+                <th className="px-4 py-3 text-right text-xs font-medium text-gray-500 dark:text-gray-400 uppercase tracking-wider whitespace-nowrap">Profit</th>
                 <th className="px-4 py-3 text-left text-xs font-medium text-gray-500 dark:text-gray-400 uppercase tracking-wider">Status</th>
                 <th className="px-4 py-3 text-right text-xs font-medium text-gray-500 dark:text-gray-400 uppercase tracking-wider">Actions</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-gray-200 dark:divide-slate-700">
-              {filteredSales.length === 0 ? (
-                <tr>
-                  <td colSpan="7" className="px-4 py-8 text-center text-gray-500 dark:text-gray-400">
-                    {searchQuery ? 'No sales match your search on this page.' : 'No sales recorded yet. Record your first sale!'}
-                  </td>
-                </tr>
-              ) : (
-                filteredSales.map((sale) => {
-                  const status = sale.payment_status || sale.paymentStatus || 'UNPAID';
-                  const statusColor = status === 'PAID' ? 'bg-green-100 text-green-700 dark:bg-green-900/30 dark:text-green-400' :
-                                      status === 'PARTIAL' ? 'bg-yellow-100 text-yellow-700 dark:bg-yellow-900/30 dark:text-yellow-400' :
-                                      'bg-red-100 text-red-700 dark:bg-red-900/30 dark:text-red-400';
-                  return (
-                    <tr key={sale.id} className="hover:bg-gray-50 dark:hover:bg-slate-700/50 transition">
-                      <td className="px-4 py-3 text-sm font-medium text-gray-900 dark:text-white">
-                        #{sale.invoice_no || sale.invoiceNo || String(sale.id)?.slice(0, 8) || 'N/A'}
-                      </td>
-                      <td className="px-4 py-3 text-sm text-gray-600 dark:text-gray-300">
-                        {sale.customer_name || sale.customerName || 'Walk-in'}
-                      </td>
-                      <td className="px-4 py-3 text-sm text-gray-600 dark:text-gray-300">
-                        {sale.sale_date || sale.date ? new Date(sale.sale_date || sale.date).toLocaleDateString() : 'N/A'}
-                      </td>
-                      <td className="px-4 py-3 text-sm font-medium text-right text-gray-900 dark:text-white">
-                        ₦{Number(sale.total_price || sale.totalRevenue || sale.totalPrice || 0).toLocaleString()}
-                      </td>
-                      <td className="px-4 py-3 text-sm font-medium text-right">
-                        <span className={(sale.gross_profit || sale.grossProfit || 0) > 0 ? 'text-green-600 dark:text-green-400' : 'text-red-600 dark:text-red-400'}>
-                          ₦{Number(sale.gross_profit || sale.grossProfit || 0).toLocaleString()}
-                        </span>
-                      </td>
-                      <td className="px-4 py-3 text-sm">
-                        <span className={`px-2 py-1 rounded-full text-xs font-medium ${statusColor}`}>{status}</span>
-                      </td>
-                      <td className="px-4 py-3 text-right space-x-2">
-                        <button onClick={() => fetchSaleDetail(sale.id)} className="p-1 text-gray-400 hover:text-primary-600 dark:hover:text-gold-400 transition">👁️</button>
-                        <button className="p-1 text-gray-400 hover:text-blue-600 transition">✏️</button>
-                      </td>
-                    </tr>
-                  );
-                })
-              )}
+              {pageRows.length === 0 ? (
+                <tr><td colSpan="7" className="px-4 py-8 text-center text-gray-500 dark:text-gray-400">
+                  {searchQuery ? 'No sales match your search.' : 'No sales recorded yet. Record your first sale!'}
+                </td></tr>
+              ) : pageRows.map((sale) => {
+                const status = sale.payment_status || sale.paymentStatus || 'UNPAID';
+                const statusColor = status === 'PAID' ? 'bg-green-100 text-green-700 dark:bg-green-900/30 dark:text-green-400' :
+                  status === 'PARTIAL' ? 'bg-yellow-100 text-yellow-700 dark:bg-yellow-900/30 dark:text-yellow-400' :
+                  'bg-red-100 text-red-700 dark:text-red-400';
+                return (
+                  <tr key={sale.id} className="hover:bg-gray-50 dark:hover:bg-slate-700/50 transition">
+                    <td className="px-4 py-3 text-sm font-medium text-gray-900 dark:text-white">
+                      {sale._pending ? <span className="text-amber-600 dark:text-amber-400">pending</span> : `#${sale.invoice_no || sale.invoiceNo || String(sale.id)?.slice(0, 8) || 'N/A'}`}
+                    </td>
+                    <td className="px-4 py-3 text-sm text-gray-600 dark:text-gray-300">{sale.customer_name || sale.customerName || 'Walk-in'}</td>
+                    <td className="px-4 py-3 text-sm text-gray-600 dark:text-gray-300">
+                      {sale.sale_date || sale.date ? new Date(sale.sale_date || sale.date).toLocaleDateString() : 'N/A'}
+                    </td>
+                    <td className="px-4 py-3 text-sm font-medium text-right text-gray-900 dark:text-white tabular-nums whitespace-nowrap">
+                      {formatMoney(sale.total_price || sale._displayTotal || 0)}
+                    </td>
+                    <td className="px-4 py-3 text-sm font-medium text-right tabular-nums whitespace-nowrap">
+                      <span className={(sale.gross_profit || 0) > 0 ? 'text-green-600 dark:text-green-400' : 'text-red-600 dark:text-red-400'}>
+                        {formatMoney(sale.gross_profit || 0)}
+                      </span>
+                    </td>
+                    <td className="px-4 py-3 text-sm"><span className={`px-2 py-1 rounded-full text-xs font-medium ${statusColor}`}>{status}</span></td>
+                    <td className="px-4 py-3 text-right">
+                      <button onClick={() => fetchSaleDetail(sale)} className="p-1 text-gray-400 hover:text-primary-600 dark:hover:text-gold-400 transition">👁️</button>
+                    </td>
+                  </tr>
+                );
+              })}
             </tbody>
           </table>
         </div>
-        <Pagination
-          pagination={pagination}
-          onPageChange={goToPage}
-          onLimitChange={setLimit}
-          currentLimit={currentLimit}
-        />
+        <Pagination pagination={pagination} onPageChange={goToPage} onLimitChange={setPageLimit} currentLimit={limit} />
       </div>
 
-      <RecordSaleModal
-        isOpen={showModal}
-        onClose={() => setShowModal(false)}
-        user={user}
+      <RecordSaleModal key={saleFormKey} isOpen={showModal} onClose={() => setShowModal(false)} user={user}
         setConfirmData={(data, revenue) => {
-          setConfirmData(data);
-          setTotalRevenue(revenue);
-          setShowModal(false);
-          if (data.paymentStatus === 'PARTIAL') {
-            setShowPartialModal(true);
-          } else {
-            setShowConfirmModal(true);
-          }
+          setConfirmData(data); setTotalRevenue(revenue); setShowModal(false);
+          if (data.paymentStatus === 'PARTIAL') setShowPartialModal(true);
+          else setShowConfirmModal(true);
         }}
-        setError={setError}
-      />
-
-      <SaleDetailModal
-        isOpen={showDetailModal}
-        sale={selectedSale}
-        isLoading={isLoadingDetail}
-        onClose={() => { setShowDetailModal(false); setSelectedSale(null); }}
-      />
-
-      <ConfirmModal
-        isOpen={showConfirmModal}
-        data={confirmData}
-        totalRevenue={totalRevenue}
+        setError={setError} />
+      <SaleDetailModal isOpen={showDetailModal} sale={selectedSale} isLoading={isLoadingDetail}
+        onClose={() => { setShowDetailModal(false); setSelectedSale(null); }} />
+      <ConfirmModal isOpen={showConfirmModal} data={confirmData} totalRevenue={totalRevenue}
         onConfirm={handleConfirmSale}
-        onCancel={() => {
-          if (isSubmitting) return;
-          setShowConfirmModal(false);
-          setConfirmData(null);
-          setShowModal(true);
-        }}
-        submitting={isSubmitting}
-      />
-
-      <PartialPaymentModal
-        isOpen={showPartialModal}
-        data={confirmData}
-        totalRevenue={totalRevenue}
-        amount={partialAmount}
-        setAmount={setPartialAmount}
+        onCancel={() => { if (isSubmitting) return; setShowConfirmModal(false); setConfirmData(null); setShowModal(true); }}
+        submitting={isSubmitting} />
+      <PartialPaymentModal isOpen={showPartialModal} data={confirmData} totalRevenue={totalRevenue}
+        amount={partialAmount} setAmount={setPartialAmount}
         onContinue={() => {
           const amount = parseFloat(partialAmount);
-          if (isNaN(amount) || amount <= 0) {
-            setError('Please enter a valid payment amount');
-            return;
-          }
-          // ★ FIXED v1.5.2: PARTIAL must be STRICTLY less than total.
-          // PARTIAL + full amount = PAID, not PARTIAL with 0 balance. Block it here, backend also guards.
+          if (isNaN(amount) || amount <= 0) { setError('Please enter a valid payment amount'); return; }
           if (amount >= totalRevenue) {
             setError(`For partial payment, amount must be less than total of ₦${totalRevenue.toLocaleString()}. Choose PAID for full payment.`);
             return;
           }
-          setError('');
-          setShowPartialModal(false);
+          setError(''); setShowPartialModal(false);
           setConfirmData({ ...confirmData, amountPaid: amount });
           setShowConfirmModal(true);
         }}
-        onCancel={() => {
-          setShowPartialModal(false);
-          setConfirmData(null);
-          setPartialAmount('');
-          setShowModal(true);
-        }}
-      />
+        onCancel={() => { setShowPartialModal(false); setConfirmData(null); setPartialAmount(''); setShowModal(true); }} />
     </div>
   );
 };

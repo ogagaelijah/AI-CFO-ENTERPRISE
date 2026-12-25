@@ -1,4 +1,5 @@
 // frontend/src/components/Customers/RecordCustomerModal.jsx
+// v1.2.1 — Fix: do not reset form/step when parent create fails.
 // v1.2.0-prod — Adds read-only guard: banner + disabled final submit.
 
 import { useState, useEffect } from 'react';
@@ -64,7 +65,8 @@ const RecordCustomerModal = ({ isOpen, onSubmit, onClose, error, setError, initi
     setError('');
 
     try {
-      await onSubmit(formData);
+      const result = await onSubmit(formData);
+      if (result === false) return;
       setFormData({
         name: '',
         phone: '',
@@ -75,7 +77,7 @@ const RecordCustomerModal = ({ isOpen, onSubmit, onClose, error, setError, initi
       });
       setStep(1);
     } catch (err) {
-      // Error handled in parent
+      // Error handled in parent; keep form data so user can retry.
     } finally {
       setLoading(false);
     }

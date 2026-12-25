@@ -1,4 +1,5 @@
 // frontend/src/components/Customers/CustomerTable.jsx
+// v1.1.1 — shows "· pending" label on temp/unsynced rows.
 // v1.1.0-prod — Removed Tax ID column. Added DONOR badge.
 //               Accepts entityName prop for empty-state wording.
 
@@ -54,52 +55,58 @@ const CustomerTable = ({ customers, onView, onEdit, onDelete, entityName = 'cust
             </tr>
           </thead>
           <tbody className="divide-y divide-gray-200 dark:divide-gray-700">
-            {customers.map((customer) => (
-              <tr
-                key={customer.id}
-                className="hover:bg-gray-50 dark:hover:bg-gray-700/50 transition"
-              >
-                <td className="px-4 py-3 text-sm text-gray-900 dark:text-white">
-                  {customer.name}
-                </td>
-                <td className="px-4 py-3 text-sm text-gray-600 dark:text-gray-400">
-                  {customer.phone || '-'}
-                </td>
-                <td className="px-4 py-3 text-sm text-gray-600 dark:text-gray-400">
-                  {customer.email || '-'}
-                </td>
-                <td className="px-4 py-3 text-sm">
-                  <span className={`px-2 py-1 rounded-full text-xs font-medium ${getTypeBadge(customer.type)}`}>
-                    {customer.type}
-                  </span>
-                </td>
-                <td className="px-4 py-3 text-right">
-                  <div className="flex items-center justify-end space-x-2">
-                    <button
-                      onClick={() => onView(customer.id)}
-                      className="p-1.5 text-blue-600 hover:bg-blue-50 dark:hover:bg-blue-900/20 rounded-lg transition"
-                      title="View"
-                    >
-                      <Eye className="w-4 h-4" />
-                    </button>
-                    <button
-                      onClick={() => onEdit(customer)}
-                      className="p-1.5 text-amber-600 hover:bg-amber-50 dark:hover:bg-amber-900/20 rounded-lg transition"
-                      title="Edit"
-                    >
-                      <Edit2 className="w-4 h-4" />
-                    </button>
-                    <button
-                      onClick={() => onDelete(customer)}
-                      className="p-1.5 text-red-600 hover:bg-red-50 dark:hover:bg-red-900/20 rounded-lg transition"
-                      title="Delete"
-                    >
-                      <Trash2 className="w-4 h-4" />
-                    </button>
-                  </div>
-                </td>
-              </tr>
-            ))}
+            {customers.map((customer) => {
+              const isPending = Number(customer.id) < 0 || customer.synced === 0;
+              return (
+                <tr
+                  key={customer.id}
+                  className="hover:bg-gray-50 dark:hover:bg-gray-700/50 transition"
+                >
+                  <td className="px-4 py-3 text-sm text-gray-900 dark:text-white">
+                    {customer.name}
+                    {isPending && (
+                      <span className="ml-2 text-xs font-normal text-amber-600 dark:text-amber-400">· pending</span>
+                    )}
+                  </td>
+                  <td className="px-4 py-3 text-sm text-gray-600 dark:text-gray-400">
+                    {customer.phone || '-'}
+                  </td>
+                  <td className="px-4 py-3 text-sm text-gray-600 dark:text-gray-400">
+                    {customer.email || '-'}
+                  </td>
+                  <td className="px-4 py-3 text-sm">
+                    <span className={`px-2 py-1 rounded-full text-xs font-medium ${getTypeBadge(customer.type)}`}>
+                      {customer.type}
+                    </span>
+                  </td>
+                  <td className="px-4 py-3 text-right">
+                    <div className="flex items-center justify-end space-x-2">
+                      <button
+                        onClick={() => onView(customer.id)}
+                        className="p-1.5 text-blue-600 hover:bg-blue-50 dark:hover:bg-blue-900/20 rounded-lg transition"
+                        title="View"
+                      >
+                        <Eye className="w-4 h-4" />
+                      </button>
+                      <button
+                        onClick={() => onEdit(customer)}
+                        className="p-1.5 text-amber-600 hover:bg-amber-50 dark:hover:bg-amber-900/20 rounded-lg transition"
+                        title="Edit"
+                      >
+                        <Edit2 className="w-4 h-4" />
+                      </button>
+                      <button
+                        onClick={() => onDelete(customer)}
+                        className="p-1.5 text-red-600 hover:bg-red-50 dark:hover:bg-red-900/20 rounded-lg transition"
+                        title="Delete"
+                      >
+                        <Trash2 className="w-4 h-4" />
+                      </button>
+                    </div>
+                  </td>
+                </tr>
+              );
+            })}
           </tbody>
         </table>
       </div>

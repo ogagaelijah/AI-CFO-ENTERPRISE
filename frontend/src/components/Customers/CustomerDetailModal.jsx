@@ -1,4 +1,6 @@
 // frontend/src/components/Customers/CustomerDetailModal.jsx
+// v1.2.1 — Skip history fetch for pending temp customers; date fallback
+//          for replica rows (created_at/updated_at).
 // v1.2.0-prod — Keeps spinner logic and handles history loading safely.
 
 import { useState, useEffect } from 'react';
@@ -19,6 +21,8 @@ const CustomerDetailModal = ({ isOpen, customer, isLoading, onClose, entityName 
 
   const fetchHistory = async () => {
     if (!customer) return;
+    if (Number(customer.id) < 0 || customer.synced === 0) return;
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
     try {
       setLoadingHistory(true);
       const response = await api.get(`/customers/${customer.id}/history`, {
@@ -36,7 +40,6 @@ const CustomerDetailModal = ({ isOpen, customer, isLoading, onClose, entityName 
 
   if (!isOpen) return null;
 
-  // ★ Renders spinner if the main fetch is still in progress OR if we are waiting for history
   if (isLoading || !customer) {
     return (
       <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50 backdrop-blur-sm">
@@ -61,10 +64,19 @@ const CustomerDetailModal = ({ isOpen, customer, isLoading, onClose, entityName 
     return types[type] || types.CUSTOMER;
   };
 
+  const createdRaw = customer.createdAt || customer.created_at || customer.updated_at;
+  const createdDate = createdRaw ? new Date(createdRaw) : null;
+  const createdLabel = createdDate && !Number.isNaN(createdDate.getTime())
+    ? createdDate.toLocaleDateString('en-NG', {
+        day: 'numeric',
+        month: 'short',
+        year: 'numeric',
+      })
+    : '-';
+
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50 backdrop-blur-sm">
       <div className="bg-white dark:bg-gray-800 rounded-xl shadow-xl w-full max-w-md max-h-[90vh] overflow-y-auto">
-        {/* Header */}
         <div className="sticky top-0 bg-white dark:bg-gray-800 border-b border-gray-200 dark:border-gray-700 px-6 py-4 flex items-center justify-between z-10">
           <h2 className="text-lg font-semibold text-gray-900 dark:text-white">
             {entityName} Details
@@ -77,9 +89,7 @@ const CustomerDetailModal = ({ isOpen, customer, isLoading, onClose, entityName 
           </button>
         </div>
 
-        {/* Body */}
         <div className="p-6 space-y-4">
-          {/* Name & Type */}
           <div className="flex items-start justify-between">
             <div>
               <p className="text-sm text-gray-500 dark:text-gray-400">{entityName}</p>
@@ -90,7 +100,6 @@ const CustomerDetailModal = ({ isOpen, customer, isLoading, onClose, entityName 
             </span>
           </div>
 
-          {/* Contact Info */}
           {customer.phone && (
             <div className="flex items-start space-x-3">
               <Phone className="w-5 h-5 text-gray-400 dark:text-gray-500 mt-0.5" />
@@ -131,23 +140,17 @@ const CustomerDetailModal = ({ isOpen, customer, isLoading, onClose, entityName 
             </div>
           )}
 
-          {/* Created */}
           <div className="flex items-start space-x-3 border-t border-gray-200 dark:border-gray-700 pt-4">
             <Calendar className="w-5 h-5 text-gray-400 dark:text-gray-500 mt-0.5" />
             <div>
               <p className="text-sm text-gray-500 dark:text-gray-400">Created</p>
               <p className="text-sm text-gray-900 dark:text-white">
-                {new Date(customer.createdAt).toLocaleDateString('en-NG', {
-                  day: 'numeric',
-                  month: 'short',
-                  year: 'numeric',
-                })}
+                {createdLabel}
               </p>
             </div>
           </div>
         </div>
 
-        {/* Footer */}
         <div className="sticky bottom-0 bg-white dark:bg-gray-800 border-t border-gray-200 dark:border-gray-700 px-6 py-4">
           <button
             onClick={onClose}

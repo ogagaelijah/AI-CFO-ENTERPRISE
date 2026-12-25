@@ -1,4 +1,6 @@
 // frontend/src/components/Inventory/RestockModal.jsx
+// v1.2.0 — Money exact 2 decimals everywhere (current, banner, error).
+//          tabular-nums on money/quantity inputs and summary.
 // v1.1.1 — FIX: Blank screen. v1.1.0 called useMemo() AFTER `if (!isOpen) return null`.
 //          React hooks must run before ANY early return. All hooks now run first,
 //          early return moved to the very bottom, just before JSX.
@@ -8,6 +10,12 @@ import { useState, useEffect, useMemo } from 'react';
 import { X, AlertTriangle } from 'lucide-react';
 import { useWriteGuard } from '../../hooks/useWriteGuard';
 import ReadOnlyBanner from '../common/ReadOnlyBanner';
+
+const formatMoney = (value) =>
+  `₦${Number(value || 0).toLocaleString(undefined, {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  })}`;
 
 const RestockModal = ({ isOpen, onClose, items = [], preselectedId = null, onSubmit }) => {
   const { canWrite, guardMessage } = useWriteGuard();
@@ -33,7 +41,6 @@ const RestockModal = ({ isOpen, onClose, items = [], preselectedId = null, onSub
     }
   }, [isOpen, preselectedId]);
 
-  // ★ FIX v1.1.1: ALL hooks + derived values BEFORE any return. No hook after return.
   const selectedItem = items.find(i => String(i.id) === String(selectedId));
   const oldCost = Number(selectedItem?.cost_price ?? selectedItem?.costPrice ?? 0);
   const oldSelling = Number(selectedItem?.selling_price ?? selectedItem?.sellingPrice ?? 0);
@@ -62,7 +69,7 @@ const RestockModal = ({ isOpen, onClose, items = [], preselectedId = null, onSub
     if (!Number.isFinite(qty) || qty <= 0) { setError('Quantity must be greater than 0'); return; }
     if (costPrice !== '' && (!Number.isFinite(parseFloat(costPrice)) || parseFloat(costPrice) < 0)) { setError('Cost price cannot be negative'); return; }
     if (sellingPrice !== '' && (!Number.isFinite(parseFloat(sellingPrice)) || parseFloat(sellingPrice) < 0)) { setError('Selling price cannot be negative'); return; }
-    if (costExceedsSelling) { setError(`New cost ₦${effectiveCost.toLocaleString()} is higher than selling ₦${effectiveSelling.toLocaleString()}. Raise selling price first.`); return; }
+    if (costExceedsSelling) { setError(`New cost ${formatMoney(effectiveCost)} is higher than selling ${formatMoney(effectiveSelling)}. Raise selling price first.`); return; }
 
     setLoading(true);
     setError('');
@@ -83,7 +90,6 @@ const RestockModal = ({ isOpen, onClose, items = [], preselectedId = null, onSub
     }
   };
 
-  // ★ FIX v1.1.1: Early return LAST, after all hooks.
   if (!isOpen) return null;
 
   return (
@@ -99,7 +105,7 @@ const RestockModal = ({ isOpen, onClose, items = [], preselectedId = null, onSub
 
         <form onSubmit={handleSubmit} className="p-6 space-y-4">
           <ReadOnlyBanner className="mb-2" />
-          {error && <div className="p-3 bg-red-50 dark:bg-red-900/20 border border-red-200 rounded-lg text-red-700 text-sm">{error}</div>}
+          {error && <div className="p-3 bg-red-50 dark:bg-red-900/20 border border-red-200 rounded-lg text-red-700 text-sm tabular-nums">{error}</div>}
 
           <div>
             <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">Product <span className="text-red-500">*</span></label>
@@ -116,10 +122,10 @@ const RestockModal = ({ isOpen, onClose, items = [], preselectedId = null, onSub
           </div>
 
           {selectedItem && (
-            <div className="bg-gray-50 dark:bg-gray-700/50 rounded-lg p-3 text-sm space-y-1">
+            <div className="bg-gray-50 dark:bg-gray-700/50 rounded-lg p-3 text-sm space-y-1 tabular-nums">
               <p><span className="font-medium">Current:</span> {Number(selectedItem.quantity) || 0} {baseUnit}</p>
-              <p><span className="font-medium">Cost:</span> ₦{oldCost.toLocaleString()}</p>
-              <p><span className="font-medium">Selling:</span> ₦{oldSelling.toLocaleString()}</p>
+              <p><span className="font-medium">Cost:</span> {formatMoney(oldCost)}</p>
+              <p><span className="font-medium">Selling:</span> {formatMoney(oldSelling)}</p>
               <p><span className="font-medium">Base Unit:</span> {baseUnit} <span className="text-gray-500">(locked — cannot change in Restock)</span></p>
             </div>
           )}
@@ -137,29 +143,29 @@ const RestockModal = ({ isOpen, onClose, items = [], preselectedId = null, onSub
           <div>
             <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">Quantity to Add <span className="text-red-500">*</span></label>
             <input type="number" value={quantity} onChange={(e) => setQuantity(e.target.value)} step="any" min="0"
-              placeholder="e.g. 10" className="w-full px-3 py-2 border rounded-lg bg-white dark:bg-gray-700 dark:border-gray-600 dark:text-white" />
+              placeholder="e.g. 10" className="w-full px-3 py-2 border rounded-lg bg-white dark:bg-gray-700 dark:border-gray-600 dark:text-white tabular-nums" />
           </div>
 
           <div>
             <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">New Cost Price (Optional)</label>
             <input type="number" value={costPrice} onChange={(e) => setCostPrice(e.target.value)} step="any" min="0"
-              placeholder="Leave empty to keep current cost" className="w-full px-3 py-2 border rounded-lg bg-white dark:bg-gray-700 dark:border-gray-600 dark:text-white" />
+              placeholder="Leave empty to keep current cost" className="w-full px-3 py-2 border rounded-lg bg-white dark:bg-gray-700 dark:border-gray-600 dark:text-white tabular-nums" />
           </div>
 
           <div>
             <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">New Selling Price (Optional)</label>
             <input type="number" value={sellingPrice} onChange={(e) => setSellingPrice(e.target.value)} step="any" min="0"
-              placeholder="Leave empty to keep current selling price" className="w-full px-3 py-2 border rounded-lg bg-white dark:bg-gray-700 dark:border-gray-600 dark:text-white" />
+              placeholder="Leave empty to keep current selling price" className="w-full px-3 py-2 border rounded-lg bg-white dark:bg-gray-700 dark:border-gray-600 dark:text-white tabular-nums" />
             <p className="text-xs text-gray-500 mt-1">Fill this if your new cost is higher than old selling price.</p>
           </div>
 
           {selectedItem && profitPerUnit !== null && (
-            <div className={`p-3 rounded-lg text-sm flex gap-2 ${costExceedsSelling ? 'bg-red-50 dark:bg-red-900/20 border border-red-200 text-red-700' : 'bg-green-50 dark:bg-green-900/20 border border-green-200 text-green-700'}`}>
+            <div className={`p-3 rounded-lg text-sm flex gap-2 tabular-nums ${costExceedsSelling ? 'bg-red-50 dark:bg-red-900/20 border border-red-200 text-red-700' : 'bg-green-50 dark:bg-green-900/20 border border-green-200 text-green-700'}`}>
               <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
               <span>
                 {costExceedsSelling
-                  ? `After restock: Cost ₦${effectiveCost.toLocaleString()} > Selling ₦${effectiveSelling.toLocaleString()} = LOSS of ₦${Math.abs(profitPerUnit).toLocaleString()} / unit. Raise Selling Price to at least ₦${effectiveCost.toLocaleString()}.`
-                  : `After restock: Cost ₦${effectiveCost.toLocaleString()} / Selling ₦${effectiveSelling.toLocaleString()} = Profit ₦${profitPerUnit.toLocaleString()} / unit.`}
+                  ? `After restock: Cost ${formatMoney(effectiveCost)} > Selling ${formatMoney(effectiveSelling)} = LOSS of ${formatMoney(Math.abs(profitPerUnit))} / unit. Raise Selling Price to at least ${formatMoney(effectiveCost)}.`
+                  : `After restock: Cost ${formatMoney(effectiveCost)} / Selling ${formatMoney(effectiveSelling)} = Profit ${formatMoney(profitPerUnit)} / unit.`}
               </span>
             </div>
           )}

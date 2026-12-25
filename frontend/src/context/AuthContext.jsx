@@ -1,4 +1,8 @@
 // frontend/src/context/AuthContext.jsx
+// v4.6.0 — Offline boot: cache user in localStorage, restore instantly on
+//          refresh, verify /auth/me in background. Network failure keeps
+//          session; only a real 401 logs out. Plan fetch failure no longer
+//          kills authentication.
 // v4.5.0-prod — Adds loginWithToken and ref-backed isLoggingIn for Google Auth stability.
 // v4.3.0-prod — Adds login2FA method for handling the 2FA verification step.
 
@@ -24,6 +28,41 @@ const AuthContext = createContext();
 
 const PLAN_CACHE_KEY = 'auth:plan-cache';
 const PLAN_CACHE_TTL_MS = 5 * 60 * 1000;
+
+// ★ NEW v4.6.0: Cached user for offline boot / refresh.
+// localStorage (not sessionStorage) so it survives browser restart.
+const USER_CACHE_KEY = 'auth:user-cache';
+
+const readUserCache = () => {
+  try {
+    const raw = localStorage.getItem(USER_CACHE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    return parsed?.user || null;
+  } catch {
+    return null;
+  }
+};
+
+const writeUserCache = (user) => {
+  try {
+    if (!user) return;
+    localStorage.setItem(
+      USER_CACHE_KEY,
+      JSON.stringify({ ts: Date.now(), user })
+    );
+  } catch {
+    /* storage unavailable — non-fatal */
+  }
+};
+
+const clearUserCache = () => {
+  try {
+    localStorage.removeItem(USER_CACHE_KEY);
+  } catch {
+    /* noop */
+  }
+};
 
 const readPlanCache = () => {
   try {
@@ -90,7 +129,7 @@ export const AuthProvider = ({ children }) => {
   const [user, setUser] = useState(null);
   const [isLoading, setIsLoading] = useState(true);
   const [isAuthenticated, setIsAuthenticated] = useState(false);
-  
+
   // Ref-backed isLoggingIn to prevent race conditions
   const [isLoggingIn, setIsLoggingInState] = useState(false);
   const isLoggingInRef = useRef(false);
@@ -183,6 +222,7 @@ export const AuthProvider = ({ children }) => {
       setUser(null);
       setIsAuthenticated(false);
       clearPlanCache();
+      clearUserCache();
       clearStoredToken();
     });
     return () => setUnauthorizedHandler(null);
@@ -192,6 +232,22 @@ export const AuthProvider = ({ children }) => {
     let cancelled = false;
 
     const checkAuth = async () => {
+      // ★ FIXED v4.6.0: No token = definitely logged out, skip API call.
+      if (!getStoredToken()) {
+        clearUserCache();
+        if (!cancelled) setIsLoading(false);
+        return;
+      }
+
+      // ★ FIXED v4.6.0: Restore cached user instantly so offline
+      // refresh stays on the current protected page.
+      const cachedUser = readUserCache();
+      if (cachedUser && !cancelled) {
+        setUser(cachedUser);
+        setIsAuthenticated(true);
+        setIsLoading(false);
+      }
+
       try {
         const response = await authApi.getCurrentUser();
         if (cancelled) return;
@@ -201,17 +257,41 @@ export const AuthProvider = ({ children }) => {
             response.data.user,
             response.data.business
           );
-          userData.planData = await fetchPlan();
+
+          // ★ FIXED v4.6.0: Plan failure must not kill authentication.
+          try {
+            userData.planData = await fetchPlan();
+          } catch (planErr) {
+            if (planErr?.response?.status === 401) throw planErr;
+            reportWarning('Plan fetch failed on bootstrap; using cached/fallback plan', {
+              message: planErr?.message,
+            });
+            userData.planData = cachedUser?.planData || FALLBACK_PLAN;
+          }
           if (cancelled) return;
 
           setUser(userData);
           setIsAuthenticated(true);
+          writeUserCache(userData);
         }
       } catch (err) {
-        if (err?.response?.status !== 401) {
-          reportError(err, { scope: 'AuthContext.bootstrap' });
-        } else {
+        if (err?.response?.status === 401) {
+          // Real auth failure — log out fully.
           clearStoredToken();
+          clearUserCache();
+          clearPlanCache();
+          if (!cancelled) {
+            setUser(null);
+            setIsAuthenticated(false);
+          }
+        } else {
+          // ★ FIXED v4.6.0: Network/server failure (offline refresh).
+          // Keep cached session if we have one.
+          reportError(err, { scope: 'AuthContext.bootstrap' });
+          if (!cachedUser && !cancelled) {
+            setUser(null);
+            setIsAuthenticated(false);
+          }
         }
       } finally {
         if (!cancelled) setIsLoading(false);
@@ -267,6 +347,7 @@ export const AuthProvider = ({ children }) => {
 
       setUser(newUser);
       setIsAuthenticated(true);
+      writeUserCache(newUser);
     }
 
     return response.data;
@@ -289,6 +370,7 @@ export const AuthProvider = ({ children }) => {
 
       setUser(userData);
       setIsAuthenticated(true);
+      writeUserCache(userData);
     }
 
     return response.data;
@@ -311,12 +393,13 @@ export const AuthProvider = ({ children }) => {
 
       setUser(userData);
       setIsAuthenticated(true);
+      writeUserCache(userData);
     }
 
     return response.data;
   };
 
-  // ★ NEW: Login With Token (for Google Auth)
+  // ★ Login With Token (for Google Auth)
   const loginWithToken = useCallback(
     async (token) => {
       setStoredToken(token);
@@ -334,6 +417,7 @@ export const AuthProvider = ({ children }) => {
 
       setUser(userData);
       setIsAuthenticated(true);
+      writeUserCache(userData);
 
       return userData;
     },
@@ -350,12 +434,18 @@ export const AuthProvider = ({ children }) => {
       setUser(null);
       setIsAuthenticated(false);
       clearPlanCache();
+      clearUserCache();
     }
   };
 
   const refreshPlan = useCallback(async () => {
     const planData = await fetchPlan({ force: true });
-    setUser((prev) => (prev ? { ...prev, planData } : prev));
+    setUser((prev) => {
+      if (!prev) return prev;
+      const next = { ...prev, planData };
+      writeUserCache(next);
+      return next;
+    });
     return planData;
   }, [fetchPlan]);
 
@@ -367,7 +457,11 @@ export const AuthProvider = ({ children }) => {
           response.data.user,
           response.data.business
         );
-        setUser((prev) => ({ ...prev, ...userData }));
+        setUser((prev) => {
+          const next = { ...prev, ...userData };
+          writeUserCache(next);
+          return next;
+        });
         return userData;
       }
     } catch (err) {
@@ -384,7 +478,7 @@ export const AuthProvider = ({ children }) => {
     register,
     login,
     login2FA,
-    loginWithToken, // ★ Exported
+    loginWithToken,
     logout,
     refreshPlan,
     refreshUser,
