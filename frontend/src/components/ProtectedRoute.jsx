@@ -1,10 +1,13 @@
 // frontend/src/components/ProtectedRoute.jsx
+// v2.4.0 — Login transition fix: wait on isLoggingIn (loader,
+//          no redirect mid-login); unauthenticated → /login
+//          with state.from (was / landing).
 // v2.3.0-prod — Ensures noindex is injected even during redirects to prevent URL indexing.
 // v2.2.0-prod — Applies noindex metadata to all protected application routes.
 // v2.1.0-prod — Adds allowedRoles prop.
 // v2.0.0-prod — Uses platformRole for admin access.
 
-import { Navigate } from 'react-router-dom';
+import { Navigate, useLocation } from 'react-router-dom';
 import { Helmet } from 'react-helmet-async';
 import { useAuth } from '../context/AuthContext';
 
@@ -13,10 +16,13 @@ const ProtectedRoute = ({
   requireAdmin = false,
   allowedRoles = null,
 }) => {
-  const { isAuthenticated, isLoading, user } = useAuth();
+  // ★ v2.4.0
+  const { isAuthenticated, isLoading, isLoggingIn, user } = useAuth();
+  const location = useLocation();
 
   // 1. Handle Loading State
-  if (isLoading) {
+  // ★ v2.4.0: also wait while a login is in flight.
+  if (isLoading || isLoggingIn) {
     return (
       <div className="min-h-screen flex items-center justify-center bg-gray-50 dark:bg-slate-900">
         <div className="text-center">
@@ -43,8 +49,11 @@ const ProtectedRoute = ({
   );
 
   // 3. Handle Unauthenticated
+  // ★ v2.4.0: /login with return path, was / landing.
   if (!isAuthenticated) {
-    return noIndexWrapper(<Navigate to="/" replace />);
+    return noIndexWrapper(
+      <Navigate to="/login" replace state={{ from: location }} />
+    );
   }
 
   // 4. Handle Role Restrictions

@@ -1,6 +1,8 @@
 // src/interfaces/http/routes/dashboardRoutes.js
-// v2.9.4-prod — Fixes inventoryTotal to pull Cost Value (harmonizes with Inventory & Reports).
-//               Restores Promise.allSettled for critical KPIs (prevents ₦0).
+// v2.9.5 — Reversal KPI fields, Africa/Lagos today date,
+//          cache key v15, money formatted with decimals.
+// v2.9.4-prod — Fixes inventoryTotal to pull Cost Value.
+//               Restores Promise.allSettled for critical KPIs.
 //               Keeps lowStockItems normalizer for web/mobile parity.
 
 'use strict';
@@ -207,6 +209,35 @@ const DAILY_CACHE_TTL_MS = 60 * 1000;
 const CASHFLOW_CACHE_TTL_MS = 60 * 1000;
 const RISK_CACHE_TTL_MS = 60 * 1000;
 
+// Africa/Lagos today YYYY-MM-DD, not UTC
+function lagosTodayStr() {
+  return new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Africa/Lagos',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).format(new Date());
+}
+
+function daysAgoStr(dateStr, days) {
+  const [y, m, d] = dateStr.split('-').map(Number);
+  const dt = new Date(y, m - 1, d - days);
+  return [
+    dt.getFullYear(),
+    String(dt.getMonth() + 1).padStart(2, '0'),
+    String(dt.getDate()).padStart(2, '0'),
+  ].join('-');
+}
+
+function formatMoney(value) {
+  const num = Number(value) || 0;
+  const sign = num < 0 ? '-' : '';
+  return `${sign}₦${Math.abs(num).toLocaleString('en-NG', {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  })}`;
+}
+
 // ★ Canonical normalizer — makes both sources emit the same shape.
 function normalizeLowStockItems(raw) {
   if (!Array.isArray(raw)) return [];
@@ -242,8 +273,8 @@ router.get('/summary', async (req, res) => {
       });
     }
 
-    // v14: restore allSettled — discard v13 cache
-    const cacheKey = `aicfo:dashboard:${businessId}:daily:v14`;
+    // v15: reversal KPI fix, discard v14 cache
+    const cacheKey = `aicfo:dashboard:${businessId}:daily:v15`;
 
     const data = await cacheService.getOrSet(
       cacheKey,
@@ -282,18 +313,13 @@ router.post('/health-check', (req, res) => {
 });
 
 async function fetchDashboardData({ userId, businessId, role }) {
-  const now = new Date();
-  const todayStr = now.toISOString().split('T')[0];
+  const todayStr = lagosTodayStr();
+  const startDateStr = daysAgoStr(todayStr, 30);
 
-  const thirtyDaysAgo = new Date();
-  thirtyDaysAgo.setDate(thirtyDaysAgo.getDate() - 30);
-  const startDateStr = thirtyDaysAgo.toISOString().split('T')[0];
-
-  const dailyKey = `aicfo:daily:${businessId}:${todayStr}`;
+  const dailyKey = `aicfo:daily:${businessId}:${todayStr}:v2`;
   const cashFlowKey = `aicfo:cashflow:${businessId}:${todayStr}`;
   const riskKey = `aicfo:risk:${businessId}`;
 
-  // ★ CRITICAL FIX: Use allSettled so one failing heavy service doesn't break KPIs
   const [
     dailyResult,
     analyticsResult,
@@ -366,16 +392,17 @@ async function fetchDashboardData({ userId, businessId, role }) {
 
   const todayRevenue = Number(today.revenue ?? 0);
   const todaySalesCount = Number(today.salesCount ?? 0);
+  const todayReversalsCount = Number(today.reversalsCount ?? 0);
+  const todayReversalAmount = Number(today.reversalAmount ?? 0);
   const todayExpenses = Number(today.expenses ?? 0);
   const todayProfit = Number(today.netProfit ?? 0);
   const todayNetMargin = Number(today.netMargin ?? 0);
 
-  // ★ FIXED: Harmony with Inventory/Reports. Pull Cost Value explicitly.
   const inventoryTotal = Number(
-    inventorySummaryData.total_cost_value ??  // Primary column from Repo
-    inventorySummaryData.totalCostValue ??    // CamelCase fallback
-    inventorySummaryData.totalValue ??        // Generic fallback
-    metrics.inventory ?? 0                    // Last resort
+    inventorySummaryData.total_cost_value ??
+    inventorySummaryData.totalCostValue ??
+    inventorySummaryData.totalValue ??
+    metrics.inventory ?? 0
   );
 
   const lowStockCount = Number(
@@ -427,71 +454,74 @@ async function fetchDashboardData({ userId, businessId, role }) {
       today: todayRevenue,
       month: Number(monthly.revenue ?? 0),
       growth: 0,
-      formatted: `₦${Number(todayRevenue).toLocaleString()}`,
+      reversalAmountToday: todayReversalAmount,
+      formatted: formatMoney(todayRevenue),
       label: 'Revenue Today',
     },
     profit: {
       today: todayProfit,
       month: Number(monthly.netProfit ?? 0),
       margin: Math.round(todayNetMargin * 100) / 100,
-      formatted: `₦${Number(todayProfit).toLocaleString()}`,
+      formatted: formatMoney(todayProfit),
       label: 'Profit Today',
     },
     cash: {
       current: cashCurrent,
       flow: cashCurrent,
-      formatted: `₦${Number(cashCurrent).toLocaleString()}`,
+      formatted: formatMoney(cashCurrent),
       label: 'Cash Position',
     },
     cash_in: {
       today: Number(cashFlowToday.cashIn) || 0,
-      formatted: `₦${Number(cashFlowToday.cashIn || 0).toLocaleString()}`,
+      formatted: formatMoney(cashFlowToday.cashIn || 0),
       label: 'Cash Received Today',
     },
     cash_out: {
       today: Number(cashFlowToday.cashOut) || 0,
-      formatted: `₦${Number(cashFlowToday.cashOut || 0).toLocaleString()}`,
+      formatted: formatMoney(cashFlowToday.cashOut || 0),
       label: 'Cash Paid Today',
     },
     receivables: {
       total: debtorsTotal,
       overdue: 0,
-      formatted: `₦${Number(debtorsTotal).toLocaleString()}`,
+      formatted: formatMoney(debtorsTotal),
       label: 'Debtors Owed',
     },
     payables: {
       total: creditorsTotal,
       overdue: 0,
-      formatted: `₦${Number(creditorsTotal).toLocaleString()}`,
+      formatted: formatMoney(creditorsTotal),
       label: 'You Owe',
     },
     debtors: {
       total: debtorsTotal,
       overdue: 0,
-      formatted: `₦${Number(debtorsTotal).toLocaleString()}`,
+      formatted: formatMoney(debtorsTotal),
       label: 'Debtors Owed',
     },
     creditors: {
       total: creditorsTotal,
       overdue: 0,
-      formatted: `₦${Number(creditorsTotal).toLocaleString()}`,
+      formatted: formatMoney(creditorsTotal),
       label: 'You Owe',
     },
     inventory: {
       total: inventoryTotal,
       lowStock: lowStockCount,
       lowStockItems,
-      formatted: `₦${Number(inventoryTotal).toLocaleString()}`,
+      formatted: formatMoney(inventoryTotal),
       label: 'Inventory Value',
     },
     expenses: {
       today: todayExpenses,
       month: Number(monthly.expenses ?? 0),
-      formatted: `₦${Number(todayExpenses).toLocaleString()}`,
+      formatted: formatMoney(todayExpenses),
       label: 'Expenses Today',
     },
     sales: {
       today: todaySalesCount,
+      reversalsToday: todayReversalsCount,
+      reversalAmountToday: todayReversalAmount,
       month: null,
       growth: 0,
       label: 'Sales Today',
@@ -516,13 +546,13 @@ async function fetchDashboardData({ userId, businessId, role }) {
   };
 
   if (role === 'CASHIER') {
-    kpiResponse.revenue = { today: 0, month: 0, growth: 0, formatted: '₦0', label: 'Revenue Today' };
-    kpiResponse.profit = { today: 0, month: 0, margin: 0, formatted: '₦0', label: 'Profit Today' };
-    kpiResponse.cash_out = { today: 0, formatted: '₦0', label: 'Cash Paid Today' };
-    kpiResponse.expenses = { today: 0, month: 0, formatted: '₦0', label: 'Expenses Today' };
-    kpiResponse.cash = { current: 0, flow: 0, formatted: '₦0', label: 'Cash Position' };
-    kpiResponse.payables = { total: 0, overdue: 0, formatted: '₦0', label: 'You Owe' };
-    kpiResponse.creditors = { total: 0, overdue: 0, formatted: '₦0', label: 'You Owe' };
+    kpiResponse.revenue = { today: 0, month: 0, growth: 0, reversalAmountToday: 0, formatted: '₦0.00', label: 'Revenue Today' };
+    kpiResponse.profit = { today: 0, month: 0, margin: 0, formatted: '₦0.00', label: 'Profit Today' };
+    kpiResponse.cash_out = { today: 0, formatted: '₦0.00', label: 'Cash Paid Today' };
+    kpiResponse.expenses = { today: 0, month: 0, formatted: '₦0.00', label: 'Expenses Today' };
+    kpiResponse.cash = { current: 0, flow: 0, formatted: '₦0.00', label: 'Cash Position' };
+    kpiResponse.payables = { total: 0, overdue: 0, formatted: '₦0.00', label: 'You Owe' };
+    kpiResponse.creditors = { total: 0, overdue: 0, formatted: '₦0.00', label: 'You Owe' };
   }
 
   return {
@@ -545,7 +575,7 @@ async function fetchDashboardData({ userId, businessId, role }) {
       businessId,
       generatedAt: new Date().toISOString(),
       source: 'cashflow+daily+analytics+risk+repos+projects+invoices+cashinout+students',
-      version: '2.9.4',
+      version: '2.9.5',
     },
   };
 }

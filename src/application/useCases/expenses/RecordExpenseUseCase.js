@@ -1,4 +1,5 @@
 // src/application/useCases/expenses/RecordExpenseUseCase.js
+// v2.3.0-prod — clientId passthrough for offline idempotent create.
 // v2.2.0-prod — Writes wrapped in withTransaction.
 
 const { withTransaction } = require('../../../infrastructure/database/sqlite/connection');
@@ -16,6 +17,7 @@ class RecordExpenseUseCase {
         amount,
         description = '',
         date = new Date(),
+        clientId = null,
     }) {
         if (!userId) {
             throw new Error('User ID is required');
@@ -40,6 +42,7 @@ class RecordExpenseUseCase {
             amount,
             description: description || null,
             date: dateOnly,
+            client_id: clientId || null,
         };
 
         const savedExpense = await withTransaction(async () => {

@@ -1,8 +1,16 @@
 // frontend/src/context/AuthContext.jsx
+// v4.8.0 — Login transition fix: establishSession sets user +
+//          isAuthenticated immediately, plan fetches in background
+//          and merges (plan failure never blocks/fails login).
+//          isLoggingIn set inside register/login/login2FA/
+//          loginWithToken with finally, so unauthorized guard and
+//          ProtectedRoute can wait during transition.
+// v4.7.0 — Phase M6-W: dispatches aicfo:auth-changed after every successful login
+//          (register / login / login2FA / loginWithToken) so OfflineContext
+//          runs boot sync immediately (industry standard: auth boundary signals,
+//          sync owner reacts).
 // v4.6.0 — Offline boot: cache user in localStorage, restore instantly on
-//          refresh, verify /auth/me in background. Network failure keeps
-//          session; only a real 401 logs out. Plan fetch failure no longer
-//          kills authentication.
+//          refresh, verify /auth/me in background.
 // v4.5.0-prod — Adds loginWithToken and ref-backed isLoggingIn for Google Auth stability.
 // v4.3.0-prod — Adds login2FA method for handling the 2FA verification step.
 
@@ -29,8 +37,7 @@ const AuthContext = createContext();
 const PLAN_CACHE_KEY = 'auth:plan-cache';
 const PLAN_CACHE_TTL_MS = 5 * 60 * 1000;
 
-// ★ NEW v4.6.0: Cached user for offline boot / refresh.
-// localStorage (not sessionStorage) so it survives browser restart.
+// Cached user for offline boot / refresh.
 const USER_CACHE_KEY = 'auth:user-cache';
 
 const readUserCache = () => {
@@ -95,6 +102,17 @@ const clearPlanCache = () => {
   }
 };
 
+// ★ v4.7.0 — notify OfflineContext (and any listener) that a session just started.
+const notifyAuthChange = () => {
+  try {
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new Event('aicfo:auth-changed'));
+    }
+  } catch {
+    /* noop */
+  }
+};
+
 const FALLBACK_PLAN = {
   id: 'basic',
   name: 'Basic',
@@ -130,7 +148,6 @@ export const AuthProvider = ({ children }) => {
   const [isLoading, setIsLoading] = useState(true);
   const [isAuthenticated, setIsAuthenticated] = useState(false);
 
-  // Ref-backed isLoggingIn to prevent race conditions
   const [isLoggingIn, setIsLoggingInState] = useState(false);
   const isLoggingInRef = useRef(false);
 
@@ -215,6 +232,42 @@ export const AuthProvider = ({ children }) => {
     return promise;
   }, []);
 
+  // ★ v4.8.0: Authenticate immediately, plan in background.
+  const establishSession = useCallback(
+    (userData) => {
+      if (!userData.planData) {
+        userData.planData = readPlanCache() || FALLBACK_PLAN;
+      }
+      setUser(userData);
+      setIsAuthenticated(true);
+      setIsLoading(false);
+      writeUserCache(userData);
+      notifyAuthChange();
+
+      fetchPlan({ force: true })
+        .then((planData) => {
+          setUser((prev) => {
+            if (!prev) return prev;
+            const sameUser =
+              (prev.id != null && userData.id != null && prev.id === userData.id) ||
+              (prev.email && userData.email && prev.email === userData.email);
+            if (!sameUser) return prev;
+            const next = { ...prev, planData };
+            writeUserCache(next);
+            return next;
+          });
+        })
+        .catch((err) => {
+          reportWarning('Plan fetch failed after login; keeping cached/fallback plan', {
+            message: err?.message,
+          });
+        });
+
+      return userData;
+    },
+    [fetchPlan]
+  );
+
   useEffect(() => {
     setUnauthorizedHandler(() => {
       if (isLoggingInRef.current) return;
@@ -232,15 +285,12 @@ export const AuthProvider = ({ children }) => {
     let cancelled = false;
 
     const checkAuth = async () => {
-      // ★ FIXED v4.6.0: No token = definitely logged out, skip API call.
       if (!getStoredToken()) {
         clearUserCache();
         if (!cancelled) setIsLoading(false);
         return;
       }
 
-      // ★ FIXED v4.6.0: Restore cached user instantly so offline
-      // refresh stays on the current protected page.
       const cachedUser = readUserCache();
       if (cachedUser && !cancelled) {
         setUser(cachedUser);
@@ -258,7 +308,6 @@ export const AuthProvider = ({ children }) => {
             response.data.business
           );
 
-          // ★ FIXED v4.6.0: Plan failure must not kill authentication.
           try {
             userData.planData = await fetchPlan();
           } catch (planErr) {
@@ -276,7 +325,6 @@ export const AuthProvider = ({ children }) => {
         }
       } catch (err) {
         if (err?.response?.status === 401) {
-          // Real auth failure — log out fully.
           clearStoredToken();
           clearUserCache();
           clearPlanCache();
@@ -285,8 +333,6 @@ export const AuthProvider = ({ children }) => {
             setIsAuthenticated(false);
           }
         } else {
-          // ★ FIXED v4.6.0: Network/server failure (offline refresh).
-          // Keep cached session if we have one.
           reportError(err, { scope: 'AuthContext.bootstrap' });
           if (!cachedUser && !cancelled) {
             setUser(null);
@@ -305,123 +351,117 @@ export const AuthProvider = ({ children }) => {
   }, [fetchPlan]);
 
   const register = async (userData) => {
-    const response = await authApi.register(userData);
+    setIsLoggingIn(true); // ★ v4.8.0
+    try {
+      const response = await authApi.register(userData);
 
-    if (response.data?.token) {
-      setStoredToken(response.data.token);
-    }
-
-    if (response.data?.user) {
-      const newUser = mergeBusinessFields(
-        response.data.user,
-        response.data.business
-      );
-
-      if (response.data.trial) {
-        newUser.planData = {
-          id: response.data.trial.planId,
-          name: response.data.trial.planName,
-          description: '',
-          features: {},
-          limits: {},
-          pricing: null,
-          status: 'trial',
-          billingCycle: 'trial',
-          isActive: true,
-          isTrial: true,
-          isReadOnly: false,
-          daysRemaining: response.data.trial.days,
-          trialEndDate: response.data.trial.endDate,
-          endDate: null,
-        };
-        writePlanCache(newUser.planData);
+      if (response.data?.token) {
+        setStoredToken(response.data.token);
       }
 
-      try {
-        newUser.planData = await fetchPlan({ force: true });
-      } catch (err) {
-        reportWarning('Plan fetch failed after register; using seed', {
-          message: err?.message,
-        });
+      if (response.data?.user) {
+        const newUser = mergeBusinessFields(
+          response.data.user,
+          response.data.business
+        );
+
+        if (response.data.trial) {
+          newUser.planData = {
+            id: response.data.trial.planId,
+            name: response.data.trial.planName,
+            description: '',
+            features: {},
+            limits: {},
+            pricing: null,
+            status: 'trial',
+            billingCycle: 'trial',
+            isActive: true,
+            isTrial: true,
+            isReadOnly: false,
+            daysRemaining: response.data.trial.days,
+            trialEndDate: response.data.trial.endDate,
+            endDate: null,
+          };
+          writePlanCache(newUser.planData);
+        }
+
+        establishSession(newUser); // ★ v4.8.0
       }
 
-      setUser(newUser);
-      setIsAuthenticated(true);
-      writeUserCache(newUser);
+      return response.data;
+    } finally {
+      setIsLoggingIn(false);
     }
-
-    return response.data;
   };
 
   const login = async (credentials) => {
-    const response = await authApi.login(credentials);
+    setIsLoggingIn(true); // ★ v4.8.0
+    try {
+      const response = await authApi.login(credentials);
 
-    if (response.data?.token) {
-      setStoredToken(response.data.token);
+      if (response.data?.token) {
+        setStoredToken(response.data.token);
+      }
+
+      if (response.data?.user) {
+        const userData = mergeBusinessFields(
+          response.data.user,
+          response.data.business
+        );
+        establishSession(userData); // ★ v4.8.0
+      }
+
+      return response.data;
+    } finally {
+      setIsLoggingIn(false);
     }
-
-    if (response.data?.user) {
-      const userData = mergeBusinessFields(
-        response.data.user,
-        response.data.business
-      );
-
-      userData.planData = await fetchPlan({ force: true });
-
-      setUser(userData);
-      setIsAuthenticated(true);
-      writeUserCache(userData);
-    }
-
-    return response.data;
   };
 
   const login2FA = async (tempToken, code) => {
-    const response = await authApi.login2FA(tempToken, code);
+    setIsLoggingIn(true); // ★ v4.8.0
+    try {
+      const response = await authApi.login2FA(tempToken, code);
 
-    if (response.data?.token) {
-      setStoredToken(response.data.token);
-    }
-
-    if (response.data?.user) {
-      const userData = mergeBusinessFields(
-        response.data.user,
-        response.data.business
-      );
-
-      userData.planData = await fetchPlan({ force: true });
-
-      setUser(userData);
-      setIsAuthenticated(true);
-      writeUserCache(userData);
-    }
-
-    return response.data;
-  };
-
-  // ★ Login With Token (for Google Auth)
-  const loginWithToken = useCallback(
-    async (token) => {
-      setStoredToken(token);
-
-      const response = await authApi.getCurrentUser();
-      if (!response.data?.user) {
-        throw new Error('Could not load user after login');
+      if (response.data?.token) {
+        setStoredToken(response.data.token);
       }
 
-      const userData = mergeBusinessFields(
-        response.data.user,
-        response.data.business
-      );
-      userData.planData = await fetchPlan({ force: true });
+      if (response.data?.user) {
+        const userData = mergeBusinessFields(
+          response.data.user,
+          response.data.business
+        );
+        establishSession(userData); // ★ v4.8.0
+      }
 
-      setUser(userData);
-      setIsAuthenticated(true);
-      writeUserCache(userData);
+      return response.data;
+    } finally {
+      setIsLoggingIn(false);
+    }
+  };
 
-      return userData;
+  // Login With Token (for Google Auth)
+  const loginWithToken = useCallback(
+    async (token) => {
+      setIsLoggingIn(true); // ★ v4.8.0
+      try {
+        setStoredToken(token);
+
+        const response = await authApi.getCurrentUser();
+        if (!response.data?.user) {
+          throw new Error('Could not load user after login');
+        }
+
+        const userData = mergeBusinessFields(
+          response.data.user,
+          response.data.business
+        );
+        return establishSession(userData); // ★ v4.8.0
+      } finally {
+        setIsLoggingIn(false);
+      }
     },
-    [fetchPlan]
+    [establishSession, setIsLoggingIn]
   );
 
   const logout = async () => {

@@ -1,12 +1,25 @@
-// frontend/src/components/Expenses/RecordExpenseModal.jsx
-// v1.2.0-prod — Fixes empty input for amount.
+﻿// frontend/src/components/Expenses/RecordExpenseModal.jsx
+// v1.3.0 — Offline queue hint banner.
 
-import { X } from 'lucide-react';
+import { useEffect, useState } from 'react';
+import { X, WifiOff } from 'lucide-react';
 import { useWriteGuard } from '../../hooks/useWriteGuard';
 import ReadOnlyBanner from '../common/ReadOnlyBanner';
 
 const RecordExpenseModal = ({ isOpen, form, setForm, onSubmit, onClose, error }) => {
   const { canWrite, guardMessage } = useWriteGuard();
+  const [isOnline, setIsOnline] = useState(navigator.onLine);
+
+  useEffect(() => {
+    const on = () => setIsOnline(true);
+    const off = () => setIsOnline(false);
+    window.addEventListener('online', on);
+    window.addEventListener('offline', off);
+    return () => {
+      window.removeEventListener('online', on);
+      window.removeEventListener('offline', off);
+    };
+  }, []);
 
   if (!isOpen) return null;
 
@@ -32,6 +45,13 @@ const RecordExpenseModal = ({ isOpen, form, setForm, onSubmit, onClose, error })
 
         <form onSubmit={handleSubmit} className="p-4 space-y-4">
           <ReadOnlyBanner />
+
+          {!isOnline && (
+            <div className="flex items-center gap-2 bg-amber-50 dark:bg-amber-900/20 border border-amber-200 dark:border-amber-800 text-amber-700 dark:text-amber-400 px-3 py-2 rounded-lg text-sm">
+              <WifiOff className="w-4 h-4 shrink-0" />
+              You're offline. This expense will be saved on this device and synced when you reconnect.
+            </div>
+          )}
 
           {error && (
             <div className="bg-red-50 dark:bg-red-900/20 border border-red-200 dark:border-red-800 text-red-700 dark:text-red-400 px-3 py-2 rounded-lg text-sm">
@@ -65,7 +85,6 @@ const RecordExpenseModal = ({ isOpen, form, setForm, onSubmit, onClose, error })
             </label>
             <input
               type="number"
-              // ★ FIXED: Removed || 0
               value={form.amount}
               onChange={(e) => setForm({ ...form, amount: e.target.value })}
               className="w-full px-3 py-2 border border-gray-300 dark:border-slate-600 rounded-lg bg-white dark:bg-slate-700 text-gray-900 dark:text-white focus:ring-2 focus:ring-primary-500 focus:border-transparent"

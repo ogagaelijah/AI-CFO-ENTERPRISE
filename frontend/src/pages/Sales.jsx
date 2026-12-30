@@ -1,4 +1,7 @@
 // frontend/src/pages/Sales.jsx
+// v2.2.1 - Pass onRetryFailed/onDiscardFailed to SaleDetailModal.
+// v2.2.0 - Failed sync sales (synced=2) shown in history: red
+//          SYNC FAILED badge, Retry/Discard, local detail.
 // v2.1.0 - Sale void/reversal UI: VOIDED/REVERSED badges, muted rows,
 //          void button (staff request / owner direct via
 //          VoidRequestModal), owner Void Approvals entry with pending
@@ -89,7 +92,6 @@ const upsertSaleReplica = async (sale) => {
   });
 };
 
-// Optimistic local stock preview only. Backend decrements for real on sync.
 const decrementReplicaStock = async (confirmItems) => {
   const byRef = new Map();
   for (const it of confirmItems || []) {
@@ -117,7 +119,7 @@ const decrementReplicaStock = async (confirmItems) => {
 
 const Sales = () => {
   const { user } = useAuth();
-  const { isOnline, queue, syncQueue, addSaleToQueue } = useOffline();
+  const { isOnline, queue, failedQueue, retryFailedRecord, discardFailedRecord, syncQueue, addSaleToQueue } = useOffline();
   const isOwner = user?.role === 'OWNER';
   const canRequestVoid = ['OWNER', 'ADMIN', 'MANAGER', 'CASHIER'].includes(user?.role);
 
@@ -184,13 +186,12 @@ const Sales = () => {
     return () => { alive = false; };
   }, [readReplica]);
 
-  // Owner-only pending void count for the approvals entry badge.
   const fetchPendingVoidCount = useCallback(async () => {
     if (!isOwner || !isOnlineRef.current) return;
     try {
       const res = await api.get('/sales/void-requests/pending');
       setPendingVoidCount(res.data?.data?.count ?? res.data?.data?.requests?.length ?? 0);
-    } catch { /* badge only, approvals modal surfaces real errors */ }
+    } catch { /* badge only */ }
   }, [isOwner]);
 
   useEffect(() => { fetchPendingVoidCount(); }, [fetchPendingVoidCount, isOnline]);
@@ -218,7 +219,31 @@ const Sales = () => {
     [queue]
   );
 
-  // Sale ids with a queued (offline) void request.
+  const failedSales = useMemo(
+    () => (failedQueue || []).filter(q => q._table === 'pendingSales').map(q => {
+      const d = q.data || q;
+      return {
+        ...d,
+        id: `failed-${q.id}`,
+        _failed: true,
+        _queueId: q.id,
+        _syncError: q.syncError,
+        _createdAt: q.createdAt,
+        _displayTotal: d._displayTotal ?? d.totalRevenue ?? 0,
+        _displayItems: d._displayItems || d.items || [],
+        _clientId: d.clientId || q.id,
+        invoice_no: 'failed',
+        sale_date: d.saleDate || d.date || q.createdAt || new Date().toISOString(),
+        payment_status: d.paymentStatus || 'UNPAID',
+        customer_name: d.customerName || 'Walk-in',
+        gross_profit: d._displayProfit ?? d.totalProfit ?? 0,
+        total_price: d._displayTotal ?? d.totalRevenue ?? 0,
+        item_name: (d.items || []).map(i => i.name).join(', '),
+      };
+    }),
+    [failedQueue]
+  );
+
   const queuedVoidSaleIds = useMemo(
     () => new Set((queue || [])
       .filter(q => q._table === 'pendingVoidRequests')
@@ -232,7 +257,10 @@ const Sales = () => {
     prevPendingRef.current = pendingSales.length;
   }, [pendingSales.length, refresh]);
 
-  const allSales = useMemo(() => [...pendingSales, ...replicaSales], [pendingSales, replicaSales]);
+  const allSales = useMemo(
+    () => [...failedSales, ...pendingSales, ...replicaSales],
+    [failedSales, pendingSales, replicaSales]
+  );
 
   const filteredSales = useMemo(() => {
     if (!searchQuery.trim()) return allSales;
@@ -257,12 +285,12 @@ const Sales = () => {
     setIsLoadingDetail(true);
     setShowDetailModal(true);
     try {
-      if (sale._pending) {
+      if (sale._pending || sale._failed) {
         setSelectedSale({
           ...sale,
           id: sale._clientId,
           items: sale._displayItems,
-          invoice_no: 'pending',
+          invoice_no: sale._failed ? 'failed' : 'pending',
           total_price: sale._displayTotal,
         });
         return;
@@ -280,8 +308,6 @@ const Sales = () => {
       }
       const cached = await getSaleDetailFromReplica(sale.id);
       if (cached) {
-        // v2.0.6 - offline deleted badge: item absent from inventory
-        // replica (tombstone applied) = deleted. Survives replica pull.
         const items = Array.isArray(cached.items) ? cached.items : [];
         const enriched = await Promise.all(items.map(async (it) => {
           const ref = it.inventoryId ?? it.inventory_id ?? null;
@@ -485,7 +511,7 @@ const Sales = () => {
                 return (
                   <tr key={sale.id} className={`hover:bg-gray-50 dark:hover:bg-slate-700/50 transition ${(isVoided || isReversed) ? 'opacity-60' : ''}`}>
                     <td className="px-4 py-3 text-sm font-medium text-gray-900 dark:text-white">
-                      {sale._pending ? <span className="text-amber-600 dark:text-amber-400">pending</span> : `#${sale.invoice_no || sale.invoiceNo || String(sale.id)?.slice(0, 8) || 'N/A'}`}
+                      {sale._failed ? <span className="text-red-600 dark:text-red-400" title={sale._syncError}>failed</span> : sale._pending ? <span className="text-amber-600 dark:text-amber-400">pending</span> : `#${sale.invoice_no || sale.invoiceNo || String(sale.id)?.slice(0, 8) || 'N/A'}`}
                     </td>
                     <td className="px-4 py-3 text-sm text-gray-600 dark:text-gray-300">{sale.customer_name || sale.customerName || 'Walk-in'}</td>
                     <td className="px-4 py-3 text-sm text-gray-600 dark:text-gray-300">
@@ -502,6 +528,7 @@ const Sales = () => {
                     <td className="px-4 py-3 text-sm">
                       <div className="flex flex-wrap gap-1">
                         <span className={`px-2 py-1 rounded-full text-xs font-medium ${statusColor}`}>{status}</span>
+                        {sale._failed && <span className="px-2 py-1 rounded-full text-xs font-bold bg-red-600 text-white" title={sale._syncError}>SYNC FAILED</span>}
                         {isVoided && <span className="px-2 py-1 rounded-full text-xs font-bold bg-red-600 text-white">VOIDED</span>}
                         {isReversed && <span className="px-2 py-1 rounded-full text-xs font-bold bg-purple-600 text-white">REVERSED</span>}
                         {voidQueued && <span className="px-2 py-1 rounded-full text-xs font-medium bg-amber-100 text-amber-700 dark:bg-amber-900/30 dark:text-amber-400">VOID QUEUED</span>}
@@ -509,7 +536,11 @@ const Sales = () => {
                     </td>
                     <td className="px-4 py-3 text-right whitespace-nowrap">
                       <button onClick={() => fetchSaleDetail(sale)} title="View sale" className="p-1 text-gray-400 hover:text-primary-600 dark:hover:text-gold-400 transition">👁️</button>
-                      {canRequestVoid && !sale._pending && lifecycle === 'ACTIVE' && !voidQueued && (
+                      {sale._failed && (<>
+                        <button onClick={() => retryFailedRecord('pendingSales', sale._queueId)} className="px-2 py-1 ml-1 text-xs font-medium bg-red-600 hover:bg-red-700 text-white rounded">Retry</button>
+                        <button onClick={() => { if (window.confirm('Discard this failed sale permanently?')) discardFailedRecord('pendingSales', sale._queueId); }} className="px-2 py-1 ml-1 text-xs font-medium border border-red-300 text-red-600 rounded">Discard</button>
+                      </>)}
+                      {canRequestVoid && !sale._pending && !sale._failed && lifecycle === 'ACTIVE' && !voidQueued && (
                         <button onClick={() => { setVoidTarget(sale); setShowVoidModal(true); }}
                           title={isOwner ? 'Void / reverse sale' : 'Request void'}
                           className="p-1 text-gray-400 hover:text-red-600 transition">
@@ -534,7 +565,9 @@ const Sales = () => {
         }}
         setError={setError} />
       <SaleDetailModal isOpen={showDetailModal} sale={selectedSale} isLoading={isLoadingDetail}
-        onClose={() => { setShowDetailModal(false); setSelectedSale(null); }} />
+        onClose={() => { setShowDetailModal(false); setSelectedSale(null); }}
+        onRetryFailed={async (s) => { setShowDetailModal(false); setSelectedSale(null); await retryFailedRecord('pendingSales', s._queueId); await refresh(); }}
+        onDiscardFailed={async (s) => { setShowDetailModal(false); setSelectedSale(null); await discardFailedRecord('pendingSales', s._queueId); }} />
       <VoidRequestModal isOpen={showVoidModal} sale={voidTarget} isOwner={isOwner} isOnline={isOnline}
         onClose={() => { setShowVoidModal(false); setVoidTarget(null); }}
         onDone={async (message) => {

@@ -1,4 +1,7 @@
 // frontend/src/components/Inventory/AddStockModal.jsx
+// v3.5.1 — Item name min 2 chars (trimmed), matching server.
+//          Prevents offline CREATE queueing a name sync will reject,
+//          which stranded dependent sales on local_<clientId>.
 // v3.5.0 — Total Cost exact 2 decimals, tabular-nums on numeric inputs.
 // v3.4.1-prod — Fixes Base Unit dropdown for Pack/Carton scenarios.
 //               - Adds Pack, Box, Bottle, Crate. Splits Piece / Roll cleanly.
@@ -53,8 +56,8 @@ const AddStockModal = ({ isOpen, onClose, onSubmit }) => {
   };
 
   const handleNext = () => {
-    if (step === 1 && !formData.itemName.trim()) {
-      setError('Item name is required');
+    if (step === 1 && formData.itemName.trim().length < 2) {
+      setError('Item name must be at least 2 characters');
       return;
     }
     if (step === 2 && (!formData.quantity || parseFloat(formData.quantity) <= 0)) {
@@ -77,6 +80,11 @@ const AddStockModal = ({ isOpen, onClose, onSubmit }) => {
   const handleSubmit = async (e) => {
     e.preventDefault();
     if (!canWrite) return;
+    if (formData.itemName.trim().length < 2) {
+      setError('Item name must be at least 2 characters');
+      setStep(1);
+      return;
+    }
     if (!formData.sellingPrice || parseFloat(formData.sellingPrice) < 0) {
       setError('Selling price cannot be negative');
       return;
@@ -115,7 +123,7 @@ const AddStockModal = ({ isOpen, onClose, onSubmit }) => {
     setError('');
     try {
       const payload = {
-        itemName: formData.itemName,
+        itemName: formData.itemName.trim(),
         baseUnit: formData.baseUnit,
         quantity: parseFloat(formData.quantity),
         costPrice: parseFloat(formData.costPrice),

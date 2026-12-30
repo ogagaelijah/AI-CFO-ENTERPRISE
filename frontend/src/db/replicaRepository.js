@@ -1,4 +1,18 @@
 // frontend/src/db/replicaRepository.js
+// v1.2.0 — Expenses replica (localDB v4): pullExpenses (?since=
+//          incremental, watermark key 'expenses', tombstone deletes
+//          local row), getExpensesFromReplica (page/limit/category/
+//          date-range + summary computed over all local rows),
+//          upsertExpenseIntoReplica, deleteExpenseFromReplica.
+// v1.1.2 — Debtors: carry last_payment_amount through applyDebtorsPage
+//          and normalizeDebtor. pullDebtors backfills once when a
+//          debtor has last_payment_date but last_payment_amount is
+//          undefined (pre-v1.1.2 rows); null = truly no payment.
+// v1.1.1 — Debtors: carry created_at + phone through applyDebtorsPage
+//          and normalizeDebtor (were dropped, Created showed N/A).
+//          pullDebtors self-heals: if any local debtor lacks
+//          created_at, pull once from epoch to backfill, then
+//          incremental resumes. normalizeDebtor exposes synced.
 // v1.1.0 — Sale void/reversal (migration 045): lifecycle fields carried
 //          through applySalesPage + normalizeSale (lifecycle_status
 //          defaults ACTIVE for pre-v3 replica rows, void_reason,
@@ -510,18 +524,24 @@ function normalizeDebtor(row) {
     customer_name: row.customer_name,
     customer_id: row.customer_id,
     customer_type: row.customer_type || 'CUSTOMER',
+    phone: row.phone ?? null,
     total_owed: Number(row.total_owed) || 0,
     amount_paid: Number(row.amount_paid) || 0,
     balance_remaining: Number(row.balance_remaining) || 0,
     status: row.status || 'ACTIVE',
     due_date: row.due_date,
     last_payment_date: row.last_payment_date,
+    // ★ v1.1.2
+    last_payment_amount:
+      row.last_payment_amount != null ? Number(row.last_payment_amount) : null,
     reference_type: row.reference_type,
     reference_id: row.reference_id,
     notes: row.notes || '',
     client_id: row.client_id,
+    created_at: row.created_at ?? row.createdAt ?? null,
     updated_at: row.updated_at,
     deleted_at: row.deleted_at,
+    synced: row.synced ?? 1,
   };
 }
 
@@ -542,16 +562,21 @@ async function applyDebtorsPage(debtors) {
         customer_name: d.customer_name ?? '',
         customer_id: d.customer_id ?? null,
         customer_type: d.customer_type || 'CUSTOMER',
+        phone: d.phone ?? null,
         total_owed: Number(d.total_owed) || 0,
         amount_paid: Number(d.amount_paid) || 0,
         balance_remaining: Number(d.balance_remaining) || 0,
         status: d.status || 'ACTIVE',
         due_date: d.due_date ?? null,
         last_payment_date: d.last_payment_date ?? null,
+        // ★ v1.1.2
+        last_payment_amount:
+          d.last_payment_amount != null ? Number(d.last_payment_amount) : null,
         reference_type: d.reference_type ?? null,
         reference_id: d.reference_id ?? null,
         notes: d.notes ?? '',
         client_id: d.client_id ?? d.clientId ?? null,
+        created_at: d.created_at ?? d.createdAt ?? null,
         updated_at: d.updated_at ?? null,
         deleted_at: null,
         synced: 1,
@@ -565,7 +590,20 @@ async function applyDebtorsPage(debtors) {
 
 export async function pullDebtors() {
   const meta = await getSyncMeta('debtors');
-  const since = meta.last_pull_at || EPOCH;
+
+  // v1.1.1 self-heal: rows saved before created_at was carried
+  // will never re-arrive on incremental pull. Backfill once.
+  // ★ v1.1.2: same for last_payment_amount (undefined = old row,
+  // null = backfilled, truly no payment).
+  const localRows = await db.debtors.toArray();
+  const needsBackfill = localRows.some(
+    (r) =>
+      !r.deleted_at &&
+      (!r.created_at ||
+        (r.last_payment_date && r.last_payment_amount === undefined))
+  );
+
+  const since = needsBackfill ? EPOCH : meta.last_pull_at || EPOCH;
 
   let limit = INITIAL_LIMIT;
   let totalUpserted = 0, totalDeleted = 0;
@@ -636,4 +674,159 @@ export async function upsertDebtorIntoReplica(debtor) {
   if (!debtor || debtor.id == null) return null;
   await applyDebtorsPage([debtor]);
   return getDebtorByIdFromReplica(debtor.id);
+}
+
+// ───────────────────────────── Expenses (v1.2.0) ─────────────────────────────
+function normalizeExpense(row) {
+  return {
+    id: row.id,
+    client_id: row.client_id ?? null,
+    business_id: row.business_id,
+    user_id: row.user_id ?? null,
+    category: row.category || 'OTHER',
+    amount: Number(row.amount) || 0,
+    description: row.description || '',
+    date: row.date,
+    created_at: row.created_at ?? null,
+    updated_at: row.updated_at ?? null,
+    deleted_at: row.deleted_at ?? null,
+    synced: row.synced ?? 1,
+  };
+}
+
+async function applyExpensesPage(expenses) {
+  if (!expenses || expenses.length === 0) return { upserted: 0, deleted: 0 };
+  let upserted = 0, deleted = 0;
+
+  await db.transaction('rw', db.expenses, async () => {
+    for (const e of expenses) {
+      if (e.deleted_at) {
+        await db.expenses.delete(e.id);
+        deleted++;
+        continue;
+      }
+      await db.expenses.put({
+        id: e.id,
+        client_id: e.client_id ?? e.clientId ?? null,
+        business_id: e.business_id ?? null,
+        user_id: e.user_id ?? null,
+        category: e.category ?? 'OTHER',
+        amount: Number(e.amount) || 0,
+        description: e.description ?? null,
+        date: e.date ?? null,
+        created_at: e.created_at ?? null,
+        updated_at: e.updated_at ?? null,
+        deleted_at: null,
+        synced: 1,
+      });
+      upserted++;
+    }
+  });
+
+  return { upserted, deleted };
+}
+
+export async function pullExpenses() {
+  const meta = await getSyncMeta('expenses');
+  const since = meta.last_pull_at || EPOCH;
+
+  let limit = INITIAL_LIMIT;
+  let totalUpserted = 0, totalDeleted = 0;
+  let serverTime = null;
+  const seenIds = new Set();
+
+  while (true) {
+    const response = await api.get(
+      `/expenses?since=${encodeURIComponent(since)}&limit=${limit}`
+    );
+    const res = response.data;
+    if (!res?.success) throw new Error(res?.message || 'Expenses pull failed');
+
+    // expenseRoutes v1.3.0: { data: { expenses, hasMore }, serverTime }
+    const expenses = Array.isArray(res.data?.expenses) ? res.data.expenses
+      : (Array.isArray(res.data) ? res.data : []);
+    const hasMore = !!(res.data?.hasMore ?? res.hasMore);
+    serverTime = res.serverTime || serverTime;
+
+    const fresh = expenses.filter((e) => {
+      if (e?.deleted_at) return true;
+      if (seenIds.has(e.id)) return false;
+      seenIds.add(e.id);
+      return true;
+    });
+
+    const { upserted, deleted } = await applyExpensesPage(fresh);
+    totalUpserted += upserted;
+    totalDeleted += deleted;
+
+    if (!hasMore) break;
+    if (limit >= MAX_LIMIT) {
+      throw new Error('Expenses pull exceeded max window (10000). Retry later.');
+    }
+    limit = Math.min(limit * 2, MAX_LIMIT);
+  }
+
+  if (serverTime) {
+    await setSyncMeta('expenses', { last_pull_at: serverTime });
+  }
+
+  return { upserted: totalUpserted, deleted: totalDeleted, serverTime };
+}
+
+export async function getExpensesFromReplica({ page = 1, limit = 50, category, startDate, endDate } = {}) {
+  const rows = (await db.expenses.toArray()).filter((r) => !r.deleted_at);
+
+  const totalAmount = rows.reduce((sum, r) => sum + (Number(r.amount) || 0), 0);
+  const summary = {
+    total_entries: rows.length,
+    total_amount: totalAmount,
+    average_amount: rows.length ? totalAmount / rows.length : 0,
+    categories_used: new Set(rows.map((r) => r.category)).size,
+  };
+
+  let filtered = rows;
+  if (category) filtered = filtered.filter((r) => r.category === category);
+  if (startDate) filtered = filtered.filter((r) => String(r.date || '') >= startDate);
+  if (endDate) filtered = filtered.filter((r) => String(r.date || '') <= endDate);
+
+  const sorted = filtered.sort((a, b) => {
+    const dateCmp = String(b.date || '').localeCompare(String(a.date || ''));
+    if (dateCmp !== 0) return dateCmp;
+    const aNum = Number(a.id), bNum = Number(b.id);
+    if (!Number.isNaN(aNum) && !Number.isNaN(bNum)) return bNum - aNum;
+    return String(b.id).localeCompare(String(a.id));
+  });
+
+  const total = sorted.length;
+  const offset = (page - 1) * limit;
+  return {
+    expenses: sorted.slice(offset, offset + limit).map(normalizeExpense),
+    summary,
+    total,
+    totalPages: Math.max(1, Math.ceil(total / limit)),
+  };
+}
+
+export async function getExpenseByIdFromReplica(id) {
+  const row = await getByIdCoerced(db.expenses, id);
+  if (!row || row.deleted_at) return null;
+  return normalizeExpense(row);
+}
+
+// Single-row upsert — apply data from a POST/PUT response without a full pull.
+// Tombstone → DELETE, same rule as applyExpensesPage.
+export async function upsertExpenseIntoReplica(expense) {
+  if (!expense || expense.id == null) return null;
+  await applyExpensesPage([expense]);
+  return getExpenseByIdFromReplica(expense.id);
+}
+
+export async function deleteExpenseFromReplica(id) {
+  await db.expenses.delete(id);
+  if (id != null && String(id).trim() !== '' && !Number.isNaN(Number(id))) {
+    await db.expenses.delete(Number(id));
+  }
+  if (typeof id === 'number') {
+    await db.expenses.delete(String(id));
+  }
 }

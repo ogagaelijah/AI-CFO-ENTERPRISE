@@ -1,11 +1,17 @@
 // frontend/src/components/Expenses/ExpenseDetailModal.jsx
-// v1.1.0-prod — Adds Internal Comments section.
+// v1.2.0 — Pending offline state, comments hidden until synced.
 
-import { X } from 'lucide-react';
-import CommentSection from '../Comments/CommentSection'; // ★ NEW
+import { X, Clock } from 'lucide-react';
+import CommentSection from '../Comments/CommentSection';
+
+const isPending = (expense) =>
+  expense?._pending === true ||
+  /^(offline|temp|local)[-_]/i.test(String(expense?.id ?? ''));
 
 const ExpenseDetailModal = ({ isOpen, expense, isLoading, onClose }) => {
   if (!isOpen) return null;
+
+  const pending = isPending(expense);
 
   const formatDate = (date) => {
     if (!date) return 'N/A';
@@ -36,6 +42,13 @@ const ExpenseDetailModal = ({ isOpen, expense, isLoading, onClose }) => {
           </div>
         ) : (
           <div className="p-4 space-y-4">
+            {pending && (
+              <div className="flex items-center gap-2 bg-amber-50 dark:bg-amber-900/20 border border-amber-200 dark:border-amber-800 text-amber-700 dark:text-amber-400 px-3 py-2 rounded-lg text-sm">
+                <Clock className="w-4 h-4 shrink-0" />
+                Saved on this device. It will sync when you reconnect.
+              </div>
+            )}
+
             <div className="grid grid-cols-2 gap-4 p-4 bg-gray-50 dark:bg-slate-700 rounded-lg">
               <div>
                 <p className="text-xs text-gray-500 dark:text-gray-400">Category</p>
@@ -43,7 +56,9 @@ const ExpenseDetailModal = ({ isOpen, expense, isLoading, onClose }) => {
               </div>
               <div>
                 <p className="text-xs text-gray-500 dark:text-gray-400">Amount</p>
-                <p className="font-bold text-red-600 dark:text-red-400">₦{(expense.amount || 0).toLocaleString()}</p>
+                <p className="font-bold text-red-600 dark:text-red-400">
+                  ₦{Number(expense.amount || 0).toLocaleString(undefined, { maximumFractionDigits: 2 })}
+                </p>
               </div>
               <div>
                 <p className="text-xs text-gray-500 dark:text-gray-400">Date</p>
@@ -55,7 +70,7 @@ const ExpenseDetailModal = ({ isOpen, expense, isLoading, onClose }) => {
               </div>
               <div>
                 <p className="text-xs text-gray-500 dark:text-gray-400">ID</p>
-                <p className="font-medium text-gray-900 dark:text-white">#{expense.id}</p>
+                <p className="font-medium text-gray-900 dark:text-white">{pending ? 'Pending' : `#${expense.id}`}</p>
               </div>
             </div>
 
@@ -66,8 +81,7 @@ const ExpenseDetailModal = ({ isOpen, expense, isLoading, onClose }) => {
               </div>
             )}
 
-            {/* ★ NEW: Internal Comments */}
-            <CommentSection entityType="EXPENSE" entityId={expense.id} />
+            {!pending && <CommentSection entityType="EXPENSE" entityId={expense.id} />}
 
             <div className="flex justify-end pt-4 border-t border-gray-200 dark:border-slate-700">
               <button

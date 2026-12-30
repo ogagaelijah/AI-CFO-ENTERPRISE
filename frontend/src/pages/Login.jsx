@@ -1,9 +1,12 @@
-
 // frontend/src/pages/Login.jsx
+// v1.3.0 — Login transition fix: navigate via isAuthenticated
+//          effect (replace, honours location.state.from), no
+//          same-tick navigate after login, no loading reset
+//          after success. Already-authenticated redirects.
 // v1.2.0 — Adds Google Auth Button.
 // v1.1.0 — Handles 2FA intercept and code verification.
-import { useState } from 'react';
-import { Link, useNavigate } from 'react-router-dom';
+import { useState, useEffect } from 'react';
+import { Link, useNavigate, useLocation } from 'react-router-dom';
 import { Helmet } from 'react-helmet-async';
 import { useTheme } from '../context/ThemeContext';
 import { useAuth } from '../context/AuthContext';
@@ -12,8 +15,10 @@ import GoogleAuthButton from '../components/auth/GoogleAuthButton';
 
 const Login = () => {
   const { theme, toggleTheme } = useTheme();
-  const { login, login2FA } = useAuth();
+  // ★ v1.3.0
+  const { login, login2FA, isAuthenticated, isLoading: authLoading } = useAuth();
   const navigate = useNavigate();
+  const location = useLocation();
   const [showPassword, setShowPassword] = useState(false);
   const [isLoading, setIsLoading] = useState(false);
   const [formData, setFormData] = useState({
@@ -25,6 +30,15 @@ const Login = () => {
   const [requires2FA, setRequires2FA] = useState(false);
   const [tempToken, setTempToken] = useState('');
   const [twoFACode, setTwoFACode] = useState('');
+
+  // ★ v1.3.0: Single navigation owner. Fires only after
+  // AuthContext state has actually updated.
+  useEffect(() => {
+    if (!authLoading && isAuthenticated && !requires2FA) {
+      const from = location.state?.from?.pathname || '/dashboard';
+      navigate(from === '/login' ? '/dashboard' : from, { replace: true });
+    }
+  }, [authLoading, isAuthenticated, requires2FA, location.state, navigate]);
 
   const handleChange = (e) => {
     const { name, value } = e.target;
@@ -58,13 +72,12 @@ const Login = () => {
         return;
       }
 
-      navigate('/dashboard');
+      // ★ v1.3.0: effect above navigates. Keep spinner until unmount.
     } catch (error) {
       console.error('Login error:', error);
       setErrors({
         submit: error.response?.data?.message || 'Invalid email or password',
       });
-    } finally {
       setIsLoading(false);
     }
   };
@@ -74,10 +87,10 @@ const Login = () => {
     setIsLoading(true);
     try {
       await login2FA(tempToken, twoFACode);
-      navigate('/dashboard');
+      setRequires2FA(false);
+      // ★ v1.3.0: effect above navigates. Keep spinner until unmount.
     } catch (error) {
       setErrors({ submit: error.response?.data?.message || 'Invalid 2FA code' });
-    } finally {
       setIsLoading(false);
     }
   };

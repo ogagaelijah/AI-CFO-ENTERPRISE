@@ -1,20 +1,25 @@
 // frontend/src/pages/Inventory.jsx
-// v2.1.0 — Delete item with pending sales: dialog warns, offers
+// v2.1.2 - Cross-client refresh: pull+re-read every 30s and on
+//          focus/visibility while open. Queue drain re-reads for
+//          any table. Fixes stale list until search (Defect 4).
+// v2.1.1 - Offline restock optimistic patch now includes cost_price
+//          and selling_price when entered. Blank prices keep old values.
+// v2.1.0 - Delete item with pending sales: dialog warns, offers
 //          keep sales (existing M7.1 order: sales sync, then delete)
 //          or cancel item + pending sales before sync. Cancel only
 //          offered when every pending sale contains only this item,
 //          so other products in a multi-item sale are never lost.
 //          Temp item cancel also removes its pending CREATE/EDIT/
 //          RESTOCK/ADJUST queue records, item never reaches server.
-// v2.0.5 — parsePacks canonicalizes packs to snake_case
+// v2.0.5 - parsePacks canonicalizes packs to snake_case
 //          (pack_name/selling_price) for replica rows. Offline temp
 //          items created with camelCase packs (packName/sellingPrice)
 //          now read correctly in RecordSaleModal.
-// v2.0.4 — optimistic ADJUST ADD/REMOVE multiplies by pack multiplier.
-// v2.0.3 — Phase M6-W: offline-first replica-backed Inventory.
+// v2.0.4 - optimistic ADJUST ADD/REMOVE multiplies by pack multiplier.
+// v2.0.3 - Phase M6-W: offline-first replica-backed Inventory.
 //          - success toast auto-clears after 4s.
 //          - Read: replica-first + pullAllReplicas on mount/refresh.
-//          - Writes: online → API + replica; offline/temp → queue + optimistic.
+//          - Writes: online -> API + replica; offline/temp -> queue + optimistic.
 //          - Preserves v1.6.1-prod: Restock sellingPrice, Add vs Restock,
 //            Cashier read-only, URL search debounce, confirm modal.
 
@@ -53,8 +58,6 @@ const makeUUID = () =>
         return (c === 'x' ? r : (r & 0x3) | 0x8).toString(16);
       });
 
-// Canonical pack shape in replica: snake_case, matching server rows.
-// Accepts camelCase from Add/Edit modals and snake_case from server.
 const parsePacks = (value) => {
   try {
     const v = typeof value === 'string' ? JSON.parse(value) : value;
@@ -142,10 +145,6 @@ const computeSummary = (rows) => {
   return { total_items: rows.length, total_quantity, total_cost_value, total_selling_value, total_profit, low_stock_count };
 };
 
-/**
- * Pending sales / inventory ops touching this item.
- * Sale line inventoryId is server id, or local_<clientId> for temp items.
- */
 const findPendingForItem = (queue, item) => {
   const localId = item?.client_id ? `local_${item.client_id}` : null;
   const matches = (inventoryId) =>
@@ -160,7 +159,6 @@ const findPendingForItem = (queue, item) => {
     return items.some((it) => matches(it?.inventoryId));
   });
 
-  // Safe to cancel whole sales only if no other product is in them.
   const cancellable =
     pendingSales.length > 0 &&
     pendingSales.every((q) => {
@@ -230,7 +228,6 @@ const Inventory = () => {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [urlSearch]);
 
-  // Auto-clear success toast
   useEffect(() => {
     if (!success) return;
     const t = setTimeout(() => setSuccess(''), 4000);
@@ -279,10 +276,24 @@ const Inventory = () => {
 
   const prevQueueLenRef = useRef(0);
   useEffect(() => {
-    const len = (queue || []).filter(q => q._table === 'pendingInventory').length;
+    const len = (queue || []).length;
     if (prevQueueLenRef.current > 0 && len === 0) readReplica();
     prevQueueLenRef.current = len;
   }, [queue, readReplica]);
+
+  // v2.1.2 cross-client freshness
+  useEffect(() => {
+    const tick = () => { if (isOnlineRef.current) refresh(); };
+    const id = setInterval(tick, 30000);
+    const onVisible = () => { if (document.visibilityState === 'visible') tick(); };
+    document.addEventListener('visibilitychange', onVisible);
+    window.addEventListener('focus', tick);
+    return () => {
+      clearInterval(id);
+      document.removeEventListener('visibilitychange', onVisible);
+      window.removeEventListener('focus', tick);
+    };
+  }, [refresh]);
 
   const total = replicaRows.length;
   const totalPages = Math.max(1, Math.ceil(total / urlLimit));
@@ -361,7 +372,7 @@ const Inventory = () => {
     await addInventoryToQueue(payload, { op: 'CREATE', localId });
     await putTempReplicaRow(payload, clientId);
     setShowAddModal(false);
-    setSuccess('Saved offline — will sync when online.');
+    setSuccess('Saved offline - will sync when online.');
     await readReplica();
   };
 
@@ -399,10 +410,14 @@ const Inventory = () => {
     await addInventoryToQueue(payload, { op: 'RESTOCK', serverId: isTemp ? null : inventoryItemId, localId });
     if (item) {
       const mult = packMultiplier(item, soldUnit);
-      await patchReplicaRow(item.id, { quantity: (Number(item.quantity) || 0) + (Number(quantity) || 0) * mult });
+      await patchReplicaRow(item.id, {
+        quantity: (Number(item.quantity) || 0) + (Number(quantity) || 0) * mult,
+        ...(costPrice != null ? { cost_price: Number(costPrice) } : {}),
+        ...(sellingPrice != null ? { selling_price: Number(sellingPrice) } : {}),
+      });
     }
     setShowRestockModal(false);
-    setSuccess('Saved offline — will sync when online.');
+    setSuccess('Saved offline - will sync when online.');
     await readReplica();
   };
 
@@ -446,7 +461,7 @@ const Inventory = () => {
     }
     setShowEditModal(false);
     setSelectedItem(null);
-    setSuccess('Saved offline — will sync when online.');
+    setSuccess('Saved offline - will sync when online.');
     await readReplica();
   };
 
@@ -497,7 +512,7 @@ const Inventory = () => {
     }
     setShowAdjustModal(false);
     setSelectedItem(null);
-    setSuccess('Saved offline — will sync when online.');
+    setSuccess('Saved offline - will sync when online.');
     await readReplica();
   };
 
@@ -508,7 +523,6 @@ const Inventory = () => {
     setDeletePending(null);
   };
 
-  // Existing delete flow. Pending sales, if any, sync before DELETE (M7.1).
   const performDeleteItem = async (snapshot) => {
     const id = snapshot.id;
     const item = allRows.find(r => String(r.id) === String(id)) || snapshot;
@@ -537,7 +551,7 @@ const Inventory = () => {
     await addInventoryToQueue({}, { op: 'DELETE', serverId: isTemp ? null : id, localId });
     await deleteReplicaRow(id);
     closeDeleteModal();
-    setSuccess('Saved offline — will sync when online.');
+    setSuccess('Saved offline - will sync when online.');
     await readReplica();
   };
 
@@ -551,8 +565,6 @@ const Inventory = () => {
     }
   };
 
-  // Cancel pending sales first, then delete item.
-  // Temp item: also cancel its pending inventory ops, nothing syncs.
   const handleDeleteCancelSales = async () => {
     if (!selectedItem || deleteSubmitting || !deletePending?.cancellable) return;
     const snapshot = selectedItem;
@@ -647,7 +659,7 @@ const Inventory = () => {
       {pendingBanner && (
         <div className="bg-amber-50 dark:bg-amber-900/20 border border-amber-200 dark:border-amber-800 text-amber-800 dark:text-amber-300 px-4 py-3 rounded-lg flex items-center justify-between">
           <span>
-            {!isOnline ? 'Offline — showing saved inventory.' : 'Pending inventory changes waiting to sync.'}
+            {!isOnline ? 'Offline - showing saved inventory.' : 'Pending inventory changes waiting to sync.'}
             {pendingInventoryCount > 0 && ` (${pendingInventoryCount} pending)`}
           </span>
           {isOnline && pendingInventoryCount > 0 && (

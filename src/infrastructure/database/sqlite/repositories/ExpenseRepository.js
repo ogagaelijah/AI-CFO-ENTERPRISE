@@ -1,4 +1,6 @@
 // src/infrastructure/database/sqlite/repositories/ExpenseRepository.js
+// v1.2.0-prod — Offline replica: client_id idempotent create,
+//               deleted_at soft delete, findSince incremental pull.
 // v1.1.0-prod — Adds countByBusinessId(businessId, filters) for pagination.
 // Postgres async. Same logic as SQLite.
 
@@ -12,8 +14,8 @@ class ExpenseRepository extends BaseRepository {
     async create(expenseData) {
         const result = await this._query(
             `INSERT INTO expenses (
-                user_id, business_id, category, amount, description, date
-            ) VALUES ($1, $2, $3, $4, $5, $6)
+                user_id, business_id, category, amount, description, date, client_id
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7)
             RETURNING id`,
             [
                 expenseData.userId ?? expenseData.user_id ?? null,
@@ -22,18 +24,43 @@ class ExpenseRepository extends BaseRepository {
                 expenseData.amount,
                 expenseData.description || null,
                 expenseData.date || new Date().toISOString().split('T')[0],
+                expenseData.clientId ?? expenseData.client_id ?? null,
             ]
         );
         return this.findById(result.rows[0].id);
     }
 
     async findById(id) {
-        const result = await this._query('SELECT * FROM expenses WHERE id = $1', [id]);
+        const result = await this._query(
+            'SELECT * FROM expenses WHERE id = $1 AND deleted_at IS NULL',
+            [id]
+        );
         return result.rows[0] || null;
     }
 
+    async findByClientId(businessId, clientId) {
+        if (!clientId) return null;
+        const result = await this._query(
+            'SELECT * FROM expenses WHERE business_id = $1 AND client_id = $2',
+            [businessId, clientId]
+        );
+        return result.rows[0] || null;
+    }
+
+    // Incremental replica pull: includes soft-deleted tombstones.
+    async findSince(businessId, since, limit = 500) {
+        const result = await this._query(
+            `SELECT * FROM expenses
+             WHERE business_id = $1 AND (updated_at > $2 OR deleted_at > $2)
+             ORDER BY updated_at ASC
+             LIMIT $3`,
+            [businessId, since, limit]
+        );
+        return result.rows;
+    }
+
     async findByBusinessId(businessId, options = {}) {
-        let query = 'SELECT * FROM expenses WHERE business_id = $1';
+        let query = 'SELECT * FROM expenses WHERE business_id = $1 AND deleted_at IS NULL';
         const params = [businessId];
         let i = 2;
 
@@ -67,7 +94,7 @@ class ExpenseRepository extends BaseRepository {
 
     async findByUserId(userId) {
         const result = await this._query(
-            'SELECT * FROM expenses WHERE user_id = $1 ORDER BY date DESC',
+            'SELECT * FROM expenses WHERE user_id = $1 AND deleted_at IS NULL ORDER BY date DESC',
             [userId]
         );
         return result.rows;
@@ -76,7 +103,7 @@ class ExpenseRepository extends BaseRepository {
     async findByDateRange(businessId, startDate, endDate) {
         const result = await this._query(
             `SELECT * FROM expenses
-             WHERE business_id = $1 AND date BETWEEN $2 AND $3
+             WHERE business_id = $1 AND deleted_at IS NULL AND date BETWEEN $2 AND $3
              ORDER BY date DESC`,
             [businessId, startDate, endDate]
         );
@@ -86,7 +113,7 @@ class ExpenseRepository extends BaseRepository {
     async findByCategory(businessId, category) {
         const result = await this._query(
             `SELECT * FROM expenses
-             WHERE business_id = $1 AND category = $2
+             WHERE business_id = $1 AND deleted_at IS NULL AND category = $2
              ORDER BY date DESC`,
             [businessId, category]
         );
@@ -103,15 +130,8 @@ class ExpenseRepository extends BaseRepository {
         });
     }
 
-    /**
-     * Count rows for pagination metadata. Mirrors findByBusinessId filters.
-     *
-     * @param {number|string} businessId
-     * @param {{ category?: string, startDate?: string, endDate?: string }} filters
-     * @returns {Promise<number>}
-     */
     async countByBusinessId(businessId, filters = {}) {
-        let query = 'SELECT COUNT(*)::int AS count FROM expenses WHERE business_id = $1';
+        let query = 'SELECT COUNT(*)::int AS count FROM expenses WHERE business_id = $1 AND deleted_at IS NULL';
         const params = [businessId];
         let i = 2;
 
@@ -136,7 +156,7 @@ class ExpenseRepository extends BaseRepository {
         const today = new Date().toISOString().split('T')[0];
         const result = await this._query(
             `SELECT * FROM expenses
-             WHERE business_id = $1 AND date = $2
+             WHERE business_id = $1 AND deleted_at IS NULL AND date = $2
              ORDER BY date DESC`,
             [businessId, today]
         );
@@ -151,7 +171,7 @@ class ExpenseRepository extends BaseRepository {
                 COALESCE(AVG(amount), 0) as average_amount,
                 COUNT(DISTINCT category)::int as categories_used
              FROM expenses
-             WHERE business_id = $1`,
+             WHERE business_id = $1 AND deleted_at IS NULL`,
             [businessId]
         );
 
@@ -174,7 +194,7 @@ class ExpenseRepository extends BaseRepository {
                 COALESCE(SUM(amount), 0) as total_amount,
                 COUNT(DISTINCT category)::int as categories_used
              FROM expenses
-             WHERE business_id = $1
+             WHERE business_id = $1 AND deleted_at IS NULL
                AND date BETWEEN $2 AND $3`,
             [businessId, startDate, endDate]
         );
@@ -220,7 +240,7 @@ class ExpenseRepository extends BaseRepository {
         values.push(id);
 
         const result = await this._query(
-            `UPDATE expenses SET ${fields.join(', ')} WHERE id = $${i}`,
+            `UPDATE expenses SET ${fields.join(', ')} WHERE id = $${i} AND deleted_at IS NULL`,
             values
         );
 
@@ -232,7 +252,10 @@ class ExpenseRepository extends BaseRepository {
     }
 
     async delete(id) {
-        const result = await this._query('DELETE FROM expenses WHERE id = $1', [id]);
+        const result = await this._query(
+            'UPDATE expenses SET deleted_at = NOW(), updated_at = NOW() WHERE id = $1 AND deleted_at IS NULL',
+            [id]
+        );
         return result.rowCount > 0;
     }
 }

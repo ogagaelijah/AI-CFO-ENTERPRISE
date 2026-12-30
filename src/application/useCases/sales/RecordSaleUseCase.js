@@ -1,4 +1,10 @@
 // src/application/useCases/sales/RecordSaleUseCase.js
+// v4.0.4 — Debtor ledger tally fix: total_owed = total credit given.
+//          _createOrUpdateDebtor increments total_owed by full sale
+//          amount (balanceRemaining + paidAmount), was balance only,
+//          so PARTIAL sales broke total_owed = amount_paid + balance.
+//          Reuses PAID debtor row (reopens) so lifetime cumulative
+//          does not reset. Backfill existing rows separately.
 // v4.0.3 — Universal Base Unit Math Engine.
 //          - Removes ALL frontend math trust for multiplier + cost.
 //          - Uses InventoryRepository.resolveSalePricing(businessId, inventoryId, soldUnit) for DB multiplier + cost.
@@ -278,11 +284,19 @@ class RecordSaleUseCase {
         if (!customerName || balanceRemaining <= 0) return;
 
         const existing = await this.debtorRepository.findByCustomerName(businessId, customerName);
-        const openDebtor = (existing || []).find(d => Number(d.balance_remaining) > 0);
+        // ★ v4.0.4: prefer open debtor, else reuse PAID row (reopen)
+        // so lifetime total_owed/amount_paid cumulative does not reset.
+        const openDebtor =
+            (existing || []).find(d => Number(d.balance_remaining) > 0) ||
+            (existing || [])[0] ||
+            null;
+
+        // ★ v4.0.4: total_owed = total credit given = full sale amount.
+        const creditGiven = round2(Number(balanceRemaining || 0) + Number(paidAmount || 0));
 
         if (openDebtor) {
             const updateData = {
-                total_owed: round2(Number(openDebtor.total_owed || 0) + balanceRemaining),
+                total_owed: round2(Number(openDebtor.total_owed || 0) + creditGiven),
                 balance_remaining: round2(Number(openDebtor.balance_remaining || 0) + balanceRemaining),
                 amount_paid: round2(Number(openDebtor.amount_paid || 0) + paidAmount),
                 status: 'ACTIVE',
@@ -302,7 +316,8 @@ class RecordSaleUseCase {
                 customer_name: customerName,
                 customer_phone: customerPhone || null,
                 customer_id: customerId || null,
-                total_owed: balanceRemaining,
+                // ★ v4.0.4: was balanceRemaining only
+                total_owed: creditGiven,
                 balance_remaining: balanceRemaining,
                 amount_paid: paidAmount,
                 status: 'ACTIVE',

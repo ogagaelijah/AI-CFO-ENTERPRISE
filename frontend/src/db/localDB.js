@@ -1,4 +1,10 @@
 // frontend/src/db/localDB.js
+// v4.0.0 — Expenses replica (offline read):
+//          - db.version(4): new expenses table
+//            (id, client_id, updated_at, date, deleted_at).
+//            Populated by replicaRepository.pullExpenses().
+//          v1/v2/v3 schemas untouched; Dexie upgrades automatically,
+//          existing data kept.
 // v3.0.0 — Sale void/reversal (migration 045):
 //          - db.version(3): salesHistory gains lifecycle_status index
 //            (VOIDED/REVERSED filtering); new pendingVoidRequests queue
@@ -56,6 +62,12 @@ db.version(2).stores({
 db.version(3).stores({
   salesHistory: 'id, client_id, updated_at, sale_date, lifecycle_status',
   pendingVoidRequests: 'id, synced, createdAt, saleId',
+});
+
+// v4 schema — expenses replica (offline read). Only new table declared;
+// all other tables carry over unchanged.
+db.version(4).stores({
+  expenses: 'id, client_id, updated_at, date, deleted_at',
 });
 
 /**

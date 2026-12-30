@@ -1,4 +1,6 @@
 // src/interfaces/http/routes/expenseRoutes.js
+// v1.3.0-prod — Offline replica: GET /?since= incremental pull
+//               (tombstones included), POST clientId idempotent.
 // v1.2.0-prod — PUT/DELETE require OWNER/ADMIN/MANAGER. POST requires same.
 // v1.1.0-prod — Pagination on GET /.
 
@@ -20,14 +22,28 @@ router.use(authMiddleware);
 
 // =============================================
 // GET /api/expenses?page=1&limit=50
+// GET /api/expenses?since=<ISO>&limit=500  (offline replica pull)
 // =============================================
 router.get('/', async (req, res) => {
     try {
         const businessId = req.user.businessId;
-        const { category, startDate, endDate } = req.query;
+        const { category, startDate, endDate, since } = req.query;
 
         if (!businessId) {
             return res.status(400).json({ success: false, message: 'Business context required' });
+        }
+
+        if (since) {
+            const limit = Math.min(parseInt(req.query.limit) || 500, 10000);
+            const expenses = await expenseRepo.findSince(businessId, since, limit);
+            return res.json({
+                success: true,
+                serverTime: new Date().toISOString(),
+                data: {
+                    expenses: expenses || [],
+                    hasMore: (expenses || []).length >= limit,
+                },
+            });
         }
 
         const { page, limit, offset } = parsePagination(req.query);
@@ -54,7 +70,7 @@ router.get('/', async (req, res) => {
             },
         });
     } catch (error) {
-        console.error('❌ Error fetching expenses:', error);
+        console.error('Error fetching expenses:', error);
         res.status(500).json({
             success: false,
             message: error.message || 'Failed to fetch expenses'
@@ -79,11 +95,11 @@ router.get('/today', async (req, res) => {
             data: {
                 expenses: expenses || [],
                 count: expenses.length,
-                total: expenses.reduce((sum, e) => sum + e.amount, 0)
+                total: expenses.reduce((sum, e) => sum + Number(e.amount || 0), 0)
             }
         });
     } catch (error) {
-        console.error('❌ Error fetching today expenses:', error);
+        console.error('Error fetching today expenses:', error);
         res.status(500).json({
             success: false,
             message: error.message || 'Failed to fetch today expenses'
@@ -120,7 +136,7 @@ router.get('/summary', async (req, res) => {
             }
         });
     } catch (error) {
-        console.error('❌ Error fetching expense summary:', error);
+        console.error('Error fetching expense summary:', error);
         res.status(500).json({
             success: false,
             message: error.message || 'Failed to fetch expense summary'
@@ -129,7 +145,7 @@ router.get('/summary', async (req, res) => {
 });
 
 // =============================================
-// POST /api/expenses — OWNER / ADMIN / MANAGER
+// POST /api/expenses  OWNER / ADMIN / MANAGER
 // =============================================
 router.post(
     '/',
@@ -140,6 +156,7 @@ router.post(
             const userId = req.user.id;
             const businessId = req.user.businessId;
             const { category, amount, description, date } = req.body;
+            const clientId = req.body.clientId || req.body.client_id || null;
 
             if (!businessId) {
                 return res.status(400).json({ success: false, message: 'Business context required' });
@@ -151,6 +168,17 @@ router.post(
                 return res.status(400).json({ success: false, message: 'Amount must be greater than 0' });
             }
 
+            if (clientId) {
+                const existing = await expenseRepo.findByClientId(businessId, clientId);
+                if (existing) {
+                    return res.status(409).json({
+                        success: false,
+                        message: 'Expense already recorded',
+                        data: existing,
+                    });
+                }
+            }
+
             const result = await recordExpenseUseCase.execute({
                 userId,
                 businessId,
@@ -158,6 +186,7 @@ router.post(
                 amount,
                 description: description || '',
                 date: date || new Date(),
+                clientId,
             });
 
             res.status(201).json({
@@ -166,7 +195,13 @@ router.post(
                 data: result
             });
         } catch (error) {
-            console.error('❌ Error recording expense:', error);
+            if (error.code === '23505') {
+                return res.status(409).json({
+                    success: false,
+                    message: 'Expense already recorded',
+                });
+            }
+            console.error('Error recording expense:', error);
             res.status(500).json({
                 success: false,
                 message: error.message || 'Failed to record expense'
@@ -194,13 +229,13 @@ router.get('/:id', async (req, res) => {
 
         res.json({ success: true, data: expense });
     } catch (error) {
-        console.error('❌ Error fetching expense:', error);
+        console.error('Error fetching expense:', error);
         res.status(500).json({ success: false, message: error.message || 'Failed to fetch expense' });
     }
 });
 
 // =============================================
-// PUT /api/expenses/:id — OWNER / ADMIN / MANAGER
+// PUT /api/expenses/:id  OWNER / ADMIN / MANAGER
 // =============================================
 router.put(
     '/:id',
@@ -231,14 +266,14 @@ router.put(
 
             res.json({ success: true, message: 'Expense updated successfully', data: updated });
         } catch (error) {
-            console.error('❌ Error updating expense:', error);
+            console.error('Error updating expense:', error);
             res.status(500).json({ success: false, message: error.message || 'Failed to update expense' });
         }
     }
 );
 
 // =============================================
-// DELETE /api/expenses/:id — OWNER / ADMIN / MANAGER
+// DELETE /api/expenses/:id  OWNER / ADMIN / MANAGER
 // =============================================
 router.delete(
     '/:id',
@@ -262,7 +297,7 @@ router.delete(
 
             res.json({ success: true, message: 'Expense record deleted successfully' });
         } catch (error) {
-            console.error('❌ Error deleting expense:', error);
+            console.error('Error deleting expense:', error);
             res.status(500).json({ success: false, message: error.message || 'Failed to delete expense' });
         }
     }

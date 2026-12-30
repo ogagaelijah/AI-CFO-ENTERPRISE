@@ -1,8 +1,23 @@
 // frontend/src/components/Expenses/ConfirmModal.jsx
+// v1.1.0 — Number amount, offline save wording.
 
-import { X, Loader2 } from 'lucide-react';
+import { useEffect, useState } from 'react';
+import { X, Loader2, WifiOff } from 'lucide-react';
 
 const ConfirmModal = ({ isOpen, data, onConfirm, onCancel, submitting = false }) => {
+  const [isOnline, setIsOnline] = useState(navigator.onLine);
+
+  useEffect(() => {
+    const on = () => setIsOnline(true);
+    const off = () => setIsOnline(false);
+    window.addEventListener('online', on);
+    window.addEventListener('offline', off);
+    return () => {
+      window.removeEventListener('online', on);
+      window.removeEventListener('offline', off);
+    };
+  }, []);
+
   if (!isOpen) return null;
 
   const formatDate = (date) => {
@@ -34,7 +49,7 @@ const ConfirmModal = ({ isOpen, data, onConfirm, onCancel, submitting = false })
               <span className="font-medium">Category:</span> {data?.category || 'N/A'}
             </p>
             <p className="text-sm text-gray-600 dark:text-gray-300">
-              <span className="font-medium">Amount:</span> ₦{(data?.amount || 0).toLocaleString()}
+              <span className="font-medium">Amount:</span> ₦{Number(data?.amount || 0).toLocaleString(undefined, { maximumFractionDigits: 2 })}
             </p>
             {data?.description && (
               <p className="text-sm text-gray-600 dark:text-gray-300">
@@ -45,6 +60,13 @@ const ConfirmModal = ({ isOpen, data, onConfirm, onCancel, submitting = false })
               <span className="font-medium">Date:</span> {formatDate(data?.date)}
             </p>
           </div>
+
+          {!isOnline && (
+            <div className="flex items-center gap-2 bg-amber-50 dark:bg-amber-900/20 border border-amber-200 dark:border-amber-800 text-amber-700 dark:text-amber-400 px-3 py-2 rounded-lg text-sm">
+              <WifiOff className="w-4 h-4 shrink-0" />
+              You're offline. This will be saved on this device and synced when you reconnect.
+            </div>
+          )}
 
           <p className="text-sm text-gray-500 dark:text-gray-400 text-center">
             Are you sure you want to record this expense?
@@ -68,10 +90,10 @@ const ConfirmModal = ({ isOpen, data, onConfirm, onCancel, submitting = false })
               {submitting ? (
                 <>
                   <Loader2 className="w-4 h-4 animate-spin" />
-                  <span>Recording...</span>
+                  <span>{isOnline ? 'Recording...' : 'Saving...'}</span>
                 </>
               ) : (
-                <span>Confirm Expense</span>
+                <span>{isOnline ? 'Confirm Expense' : 'Save Offline'}</span>
               )}
             </button>
           </div>

@@ -1,17 +1,12 @@
 // src/infrastructure/database/sqlite/repositories/DebtorRepository.js
+// v3.9.2 — Last payment amount derived from payments ledger.
+//          SELECT_WITH_CUSTOMER LEFT JOIN LATERAL latest DEBTOR payment
+//          (RECEIVED/IN) → last_payment_amount + last_payment_at.
+//          Also joins customers.phone. _hydrate exposes phone,
+//          last_payment_amount, last_payment_date (ledger → column fallback).
+//          No migration, history backfills automatically.
 // v3.9.1 — M7 gate: offline-replica support.
-//          FIX vs v3.9.0:
-//           1. deleteByReference → soft delete (deleted_at + updated_at, live rows
-//              only). Was hard DELETE — a referenced debtor vanished with no
-//              tombstone, so mobile pull never learned it was deleted and the
-//              row came back on next pull. Hard delete() kept for admin use.
-//           2. findByBusinessIdSince → expanding window (LIMIT limit+offset,
-//              OFFSET 0, slice). Was LIMIT/OFFSET paging — a concurrent update
-//              during pull shifted page boundaries and could skip a row (same
-//              bug inventory fixed in replicaRepository v1.0.2).
-//          Preserves v3.9.0: create client_id + ON CONFLICT DO NOTHING,
-//          findByClientId, deleted_at filters, softDelete, findByBusinessIdSince
-//          signature, recordPayment, getSummary, update, delete.
+//          deleteByReference soft delete, findByBusinessIdSince expanding window.
 
 const BaseRepository = require('./BaseRepository');
 
@@ -46,12 +41,23 @@ class DebtorRepository extends BaseRepository {
                 ? row.joined_customer_name
                 : (row.customer_name || null);
 
-        const { joined_customer_name, ...rest } = row;
+        const {
+            joined_customer_name,
+            joined_customer_phone,
+            last_payment_at,
+            ...rest
+        } = row;
 
         return {
             ...rest,
             customer_name: resolvedName,
+            phone: row.phone ?? joined_customer_phone ?? null,
             due_date: toDateOnly(row.due_date),
+            last_payment_date: toDateOnly(last_payment_at || row.last_payment_date),
+            last_payment_amount:
+                row.last_payment_amount != null
+                    ? Number(row.last_payment_amount)
+                    : null,
             total_owed: Number(row.total_owed) || 0,
             amount_paid: Number(row.amount_paid) || 0,
             balance_remaining: Number(row.balance_remaining) || 0,
@@ -61,11 +67,24 @@ class DebtorRepository extends BaseRepository {
     }
 
     static SELECT_WITH_CUSTOMER =
-        `SELECT d.*, c.name AS joined_customer_name
+        `SELECT d.*, c.name AS joined_customer_name,
+                c.phone AS joined_customer_phone,
+                lp.amount AS last_payment_amount,
+                lp.payment_date AS last_payment_at
          FROM debtors d
          LEFT JOIN customers c
            ON c.id = d.customer_id
-          AND c.business_id = d.business_id`;
+          AND c.business_id = d.business_id
+         LEFT JOIN LATERAL (
+           SELECT p.amount, p.payment_date
+           FROM payments p
+           WHERE p.business_id = d.business_id
+             AND p.reference_type = 'DEBTOR'
+             AND p.reference_id = d.id
+             AND UPPER(p.payment_type) IN ('RECEIVED', 'IN')
+           ORDER BY p.payment_date DESC, p.id DESC
+           LIMIT 1
+         ) lp ON TRUE`;
 
     async create(debtorData) {
         const clientId = debtorData.clientId ?? debtorData.client_id ?? null;
@@ -143,9 +162,6 @@ class DebtorRepository extends BaseRepository {
         return this._hydrate(result.rows[0] || null);
     }
 
-    // ★ v3.9.1 FIX 1: soft delete, not hard DELETE. Tombstone (deleted_at)
-    // lets mobile pull learn the delete. Was: DELETE FROM — no tombstone,
-    // row came back on next pull.
     async deleteByReference(businessId, referenceType, referenceId) {
         const result = await this._query(
             `UPDATE debtors
@@ -169,10 +185,6 @@ class DebtorRepository extends BaseRepository {
         return result.rows.map(row => this._hydrate(row));
     }
 
-    // ★ v3.9.1 FIX 2: expanding window, not OFFSET paging. Always reads from
-    // OFFSET 0 with LIMIT (limit + offset), then slices. A concurrent update
-    // during pull cannot shift a page boundary and skip a row. Signature
-    // unchanged — existing callers passing offset keep working.
     async findByBusinessIdSince(businessId, since, { limit = 500, offset = 0 } = {}) {
         const fetchLimit = limit + (offset || 0);
         const result = await this._query(

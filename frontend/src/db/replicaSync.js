@@ -1,8 +1,11 @@
 // frontend/src/db/replicaSync.js
+// v1.1.0 — Expenses replica: pullExpenses added after debtors
+//          (no dependencies — standalone table).
 // v1.0.1 — Phase M6-W: replica sync orchestration.
 //          - pullAllReplicas(): customers → inventory → sales → debtors
-//            (dependency order — sales reference customers & inventory;
-//            debtors may be created by a sale, so sales before debtors).
+//            → expenses (dependency order — sales reference customers
+//            & inventory; debtors may be created by a sale, so sales
+//            before debtors; expenses standalone, last).
 //            Each pull is isolated in try/catch — one failure doesn't stop
 //            the rest, EXCEPT 401 which aborts the whole pull (mobile rule).
 //          - syncAll(): push (syncPendingData) then pull (pullAllReplicas).
@@ -18,6 +21,7 @@ import {
   pullInventory,
   pullSales,
   pullDebtors,
+  pullExpenses,
 } from './replicaRepository';
 
 const isOffline = () =>
@@ -38,6 +42,7 @@ async function pullAllInternal() {
     ['pullInventory', pullInventory],
     ['pullSales', pullSales],
     ['pullDebtors', pullDebtors],
+    ['pullExpenses', pullExpenses],
   ];
 
   const results = {};
@@ -63,7 +68,7 @@ async function pullAllInternal() {
 
 /**
  * Pull all replica tables in dependency order.
- * customers → inventory → sales → debtors.
+ * customers → inventory → sales → debtors → expenses.
  * Each pull isolated: one failure never blocks the others (except 401).
  * Single-flight: concurrent callers share the same promise.
  */

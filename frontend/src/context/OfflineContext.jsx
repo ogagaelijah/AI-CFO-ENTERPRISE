@@ -1,4 +1,15 @@
 // frontend/src/context/OfflineContext.jsx
+// v1.4.0 - Failed sync records (synced=2) surfaced: failedQueue,
+//          retryFailedRecord (reset to pending + sync),
+//          discardFailedRecord (delete). Fixes silent 409 drop:
+//          failed records were terminal with no UI.
+// v1.3.1 - Reconcile navigator.onLine every 5s in case online/offline
+//          event is missed (e.g. DevTools offline toggle).
+// v1.3.0 — Login transition fix: listen aicfo:auth-changed
+//          (dispatched by AuthContext v4.7+) and run boot sync
+//          after login. Was mount-only, so login from logged-out
+//          never pulled replicas until reconnect/foreground.
+//          Shared runBootSync with catch (was unhandled rejection).
 // v1.2.0 — Sale void/reversal: pendingVoidRequests queue
 //          (addVoidRequestToQueue, counted in aggregate queue,
 //          cancelable via cancelPendingRecords).
@@ -24,6 +35,7 @@ import React, {
   useRef,
 } from 'react';
 import {
+  db,
   addLocalRecord,
   getAllRecords,
   migrateLegacyQueue,
@@ -60,6 +72,7 @@ const canSync = () => {
 export const OfflineProvider = ({ children }) => {
   const [isOnline, setIsOnline] = useState(getInitialOnline);
   const [queue, setQueue] = useState([]);
+  const [failedQueue, setFailedQueue] = useState([]);
 
   const prevOnlineRef = useRef(getInitialOnline());
   const isOnlineRef = useRef(getInitialOnline());
@@ -79,21 +92,27 @@ export const OfflineProvider = ({ children }) => {
     try {
       await migrateLegacyQueue();
       const all = [];
+      const failed = [];
       for (const table of PENDING_TABLES) {
         try {
           const rows = await getAllRecords(table);
           for (const r of rows) {
             if (Number(r.synced) === 0) all.push({ ...r, _table: table });
+            else if (Number(r.synced) === 2) failed.push({ ...r, _table: table });
           }
         } catch (e) {
           console.error(`[Offline] refreshQueue ${table} failed:`, e.message);
         }
       }
-      all.sort((a, b) =>
-        String(a.createdAt || '').localeCompare(String(b.createdAt || ''))
-      );
+      const byCreated = (a, b) =>
+        String(a.createdAt || '').localeCompare(String(b.createdAt || ''));
+      all.sort(byCreated);
+      failed.sort(byCreated);
       queueRef.current = all;
-      if (mountedRef.current) setQueue(all);
+      if (mountedRef.current) {
+        setQueue(all);
+        setFailedQueue(failed);
+      }
       return all;
     } catch (e) {
       console.error('[Offline] refreshQueue failed:', e.message);
@@ -135,21 +154,12 @@ export const OfflineProvider = ({ children }) => {
     return record;
   }, [refreshQueue]);
 
-  // Offline void request: { saleId, reason } (+ clientId generated in
-  // localDB if absent, used server-side for idempotent replay).
   const addVoidRequestToQueue = useCallback(async (data, meta = {}) => {
     const record = await addLocalRecord('pendingVoidRequests', data, meta);
     await refreshQueue();
     return record;
   }, [refreshQueue]);
 
-  /**
-   * Cancel not-yet-synced queue records.
-   * Usage: cancelPendingRecords({ pendingSales: [id1, id2],
-   *                               pendingInventory: [id3] })
-   * localDB enforces synced=0, so synced/failed records survive.
-   * Returns total removed.
-   */
   const cancelPendingRecords = useCallback(
     async (byTable = {}) => {
       let removed = 0;
@@ -180,6 +190,55 @@ export const OfflineProvider = ({ children }) => {
     }
   }, [refreshQueue]);
 
+  // v1.4.0: user-confirmed retry of a FAILED record (e.g. sale that
+  // hit insufficient stock, now restocked). Resets to pending, syncs.
+  const retryFailedRecord = useCallback(
+    async (table, id) => {
+      if (!PENDING_TABLES.includes(table) || id == null) return false;
+      const row = await db[table].get(id);
+      if (!row || Number(row.synced) !== 2) return false;
+      await db[table].update(id, {
+        synced: 0,
+        syncError: null,
+        updatedAt: new Date().toISOString(),
+      });
+      await refreshQueue();
+      if (isOnlineRef.current && canSync()) await syncQueue();
+      return true;
+    },
+    [refreshQueue, syncQueue]
+  );
+
+  // v1.4.0: user-confirmed discard of a FAILED record. Only synced=2
+  // rows can be deleted this way.
+  const discardFailedRecord = useCallback(
+    async (table, id) => {
+      if (!PENDING_TABLES.includes(table) || id == null) return false;
+      const row = await db[table].get(id);
+      if (!row || Number(row.synced) !== 2) return false;
+      await db[table].delete(id);
+      await refreshQueue();
+      return true;
+    },
+    [refreshQueue]
+  );
+
+  const runBootSync = useCallback(async () => {
+    if (!isOnlineRef.current || !canSync()) return;
+    try {
+      const pending = await refreshQueue();
+      if (!canSync()) return;
+      if (pending.length > 0) {
+        syncQueue();
+      } else {
+        await pullAllReplicas();
+        lastSyncAtRef.current = Date.now();
+      }
+    } catch (e) {
+      console.error('[Offline] boot sync failed (will retry):', e.message);
+    }
+  }, [refreshQueue, syncQueue]);
+
   useEffect(() => {
     mountedRef.current = true;
     const online = getInitialOnline();
@@ -187,14 +246,7 @@ export const OfflineProvider = ({ children }) => {
     setOnlineBoth(online);
 
     if (online && canSync()) {
-      refreshQueue().then(async (pending) => {
-        if (!canSync()) return;
-        if (pending.length > 0) syncQueue();
-        else {
-          await pullAllReplicas();
-          lastSyncAtRef.current = Date.now();
-        }
-      });
+      runBootSync();
     }
 
     const handleOnline = () => {
@@ -214,16 +266,31 @@ export const OfflineProvider = ({ children }) => {
       if (syncTimeoutRef.current) clearTimeout(syncTimeoutRef.current);
     };
 
+    const handleAuthChanged = () => {
+      console.log('[Offline] Auth changed — running boot sync...');
+      runBootSync();
+    };
+
     window.addEventListener('online', handleOnline);
     window.addEventListener('offline', handleOffline);
+    window.addEventListener('aicfo:auth-changed', handleAuthChanged);
+
+    const reconcileId = setInterval(() => {
+      const actual = getInitialOnline();
+      if (actual === isOnlineRef.current) return;
+      if (actual) handleOnline();
+      else handleOffline();
+    }, 5000);
 
     return () => {
+      clearInterval(reconcileId);
       mountedRef.current = false;
       window.removeEventListener('online', handleOnline);
       window.removeEventListener('offline', handleOffline);
+      window.removeEventListener('aicfo:auth-changed', handleAuthChanged);
       if (syncTimeoutRef.current) clearTimeout(syncTimeoutRef.current);
     };
-  }, [syncQueue, refreshQueue, setOnlineBoth]);
+  }, [syncQueue, refreshQueue, setOnlineBoth, runBootSync]);
 
   useEffect(() => {
     if (!isOnline || queue.length === 0) return;
@@ -259,6 +326,7 @@ export const OfflineProvider = ({ children }) => {
       isOnline,
       setIsOnline: setOnlineBoth,
       queue,
+      failedQueue,
       addSaleToQueue,
       addInventoryToQueue,
       addCustomerToQueue,
@@ -266,6 +334,8 @@ export const OfflineProvider = ({ children }) => {
       addDebtorPaymentToQueue,
       addVoidRequestToQueue,
       cancelPendingRecords,
+      retryFailedRecord,
+      discardFailedRecord,
       syncQueue,
       refreshQueue,
     }}>

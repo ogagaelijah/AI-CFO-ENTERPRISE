@@ -1,4 +1,8 @@
 // frontend/src/components/Sales/SaleDetailModal.jsx
+// v1.10.0 — Failed sale Retry/Discard buttons in footer
+//           (onRetryFailed/onDiscardFailed props from Sales).
+// v1.9.0 — Failed sync sale: red banner with syncError reason,
+//          failed invoice/badge, no comments/receipt.
 // v1.8.0 — Sale void/reversal: VOIDED/REVERSED banner (reason, date),
 //          void_requests audit history, receipt buttons labelled
 //          with lifecycle status.
@@ -8,7 +12,7 @@
 // v1.6.0-prod — soldUnit label for all non-base units.
 // v1.5.0-prod — Lazy-loaded sale receipt PDF.
 
-import { X, Printer, Download, Ban } from 'lucide-react';
+import { X, Printer, Download, Ban, AlertTriangle } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext';
 import { printSaleReceipt, downloadSaleReceiptPDF } from '../../utils/saleReceipt';
 import CommentSection from '../Comments/CommentSection';
@@ -19,7 +23,7 @@ const formatMoney = (value) =>
 const formatDateTime = (value) =>
   value ? new Date(value).toLocaleString() : 'N/A';
 
-const SaleDetailModal = ({ isOpen, sale, isLoading, onClose, businessInfo = null }) => {
+const SaleDetailModal = ({ isOpen, sale, isLoading, onClose, businessInfo = null, onRetryFailed = null, onDiscardFailed = null }) => {
   const { user } = useAuth();
   if (!isOpen) return null;
 
@@ -36,7 +40,9 @@ const SaleDetailModal = ({ isOpen, sale, isLoading, onClose, businessInfo = null
   }
 
   const items = sale.items || [];
-  const isPending = sale.invoice_no === 'pending' || sale._pending;
+  const isFailed = sale.invoice_no === 'failed' || sale._failed;
+  const isPending = !isFailed && (sale.invoice_no === 'pending' || sale._pending);
+  const isLocalOnly = isPending || isFailed;
   const lifecycle = sale.lifecycle_status || 'ACTIVE';
   const isVoided = lifecycle === 'VOIDED';
   const isReversed = lifecycle === 'REVERSED';
@@ -100,6 +106,19 @@ const SaleDetailModal = ({ isOpen, sale, isLoading, onClose, businessInfo = null
         </div>
 
         <div className="p-4 space-y-4">
+          {isFailed && (
+            <div className="bg-red-50 dark:bg-red-900/20 border border-red-200 dark:border-red-800 text-red-800 dark:text-red-300 px-4 py-3 rounded-lg text-sm">
+              <p className="font-bold flex items-center gap-2">
+                <AlertTriangle className="w-4 h-4" />
+                This sale failed to sync
+              </p>
+              <p className="mt-1">{sale._syncError || sale.syncError || 'Unknown sync error'}</p>
+              <p className="mt-1 text-xs opacity-80">
+                It is not in your server records, revenue or stock. Fix the cause, then Retry sync below, or Discard it.
+              </p>
+            </div>
+          )}
+
           {isPending && (
             <div className="bg-amber-50 dark:bg-amber-900/20 border border-amber-200 dark:border-amber-800 text-amber-800 dark:text-amber-300 px-4 py-3 rounded-lg text-sm">
               Pending sync — invoice, receipt and comments available after this sale syncs.
@@ -134,6 +153,9 @@ const SaleDetailModal = ({ isOpen, sale, isLoading, onClose, businessInfo = null
             <div>
               <p className="text-gray-500 dark:text-gray-400">Payment Status</p>
               <span className={`px-2 py-1 rounded-full text-xs font-medium ${statusColor}`}>{sale.payment_status}</span>
+              {isFailed && (
+                <span className="ml-1 px-2 py-1 rounded-full text-xs font-bold text-white bg-red-600">SYNC FAILED</span>
+              )}
               {(isVoided || isReversed) && (
                 <span className={`ml-1 px-2 py-1 rounded-full text-xs font-bold text-white ${isVoided ? 'bg-red-600' : 'bg-purple-600'}`}>
                   {lifecycle}
@@ -149,7 +171,11 @@ const SaleDetailModal = ({ isOpen, sale, isLoading, onClose, businessInfo = null
             <div>
               <p className="text-gray-500 dark:text-gray-400">Invoice #</p>
               <p className="font-medium text-gray-900 dark:text-white">
-                {isPending ? <span className="text-amber-600 dark:text-amber-400">pending</span> : (sale.invoice_no || `#${sale.id}`)}
+                {isFailed
+                  ? <span className="text-red-600 dark:text-red-400">failed</span>
+                  : isPending
+                    ? <span className="text-amber-600 dark:text-amber-400">pending</span>
+                    : (sale.invoice_no || `#${sale.id}`)}
               </p>
             </div>
             {(sale.payment_status === 'PARTIAL' || sale.payment_status === 'UNPAID') && (
@@ -258,10 +284,10 @@ const SaleDetailModal = ({ isOpen, sale, isLoading, onClose, businessInfo = null
             </div>
           )}
 
-          {!isPending && <CommentSection entityType="SALE" entityId={sale.id} />}
+          {!isLocalOnly && <CommentSection entityType="SALE" entityId={sale.id} />}
 
           <div className="flex flex-col sm:flex-row sm:justify-end gap-2 pt-4 border-t border-gray-200 dark:border-slate-700">
-            {!isPending && (
+            {!isLocalOnly && (
               <>
                 <button type="button" onClick={handleDownloadPDF}
                   className="inline-flex items-center justify-center gap-2 px-4 py-2 bg-gray-100 dark:bg-gray-700 hover:bg-gray-200 dark:hover:bg-gray-600 text-gray-700 dark:text-gray-300 text-sm font-medium rounded-lg transition">
@@ -272,6 +298,18 @@ const SaleDetailModal = ({ isOpen, sale, isLoading, onClose, businessInfo = null
                   <Printer className="w-4 h-4" /> Print Receipt{(isVoided || isReversed) ? ` (${lifecycle})` : ''}
                 </button>
               </>
+            )}
+            {isFailed && onRetryFailed && (
+              <button type="button" onClick={() => onRetryFailed(sale)}
+                className="px-4 py-2 bg-red-600 hover:bg-red-700 text-white text-sm font-medium rounded-lg transition">
+                Retry sync
+              </button>
+            )}
+            {isFailed && onDiscardFailed && (
+              <button type="button" onClick={() => { if (window.confirm('Discard this failed sale permanently?')) onDiscardFailed(sale); }}
+                className="px-4 py-2 border border-red-300 dark:border-red-700 text-red-600 dark:text-red-400 text-sm font-medium rounded-lg transition">
+                Discard
+              </button>
             )}
             <button type="button" onClick={onClose}
               className="px-4 py-2 bg-gray-100 dark:bg-gray-700 hover:bg-gray-200 dark:hover:bg-gray-600 text-gray-700 dark:text-gray-300 text-sm font-medium rounded-lg transition">

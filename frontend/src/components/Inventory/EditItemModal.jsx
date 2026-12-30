@@ -1,4 +1,6 @@
 // frontend/src/components/Inventory/EditItemModal.jsx
+// v3.5.1 — Item name min 2 chars (trimmed), matching server/AddStockModal.
+//          Prevents offline EDIT queueing a name sync will reject.
 // v3.5.0 — Money exact 2 decimals, tabular-nums. FIX reorder_level ?? 5
 //          (0 = never warn, was reset to 5). Profit NaN guard.
 // v3.4.1-prod — Matches AddStockModal v3.4.1.
@@ -82,8 +84,8 @@ const EditItemModal = ({ isOpen, item, onClose, onSubmit }) => {
   const handleSubmit = async (e) => {
     e.preventDefault();
     if (!canWrite) return;
-    if (!formData.itemName.trim()) {
-      setError('Item name is required');
+    if (formData.itemName.trim().length < 2) {
+      setError('Item name must be at least 2 characters');
       return;
     }
     if (parseFloat(formData.costPrice) < 0) {

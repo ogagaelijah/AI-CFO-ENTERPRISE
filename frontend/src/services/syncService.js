@@ -1,4 +1,10 @@
 // frontend/src/services/syncService.js
+// v2.2.0 — Expenses replica: pendingExpenses POST response upserted
+//          into expenses replica; 409 duplicate upserts server row
+//          from error body; pullExpenses() after push phases
+//          (failure logged, never breaks sync). clientId already
+//          sent via stripLocalFields (record.id) — expenseRoutes
+//          v1.3.0 makes replay idempotent.
 // v2.1.0 — Sale void/reversal: pendingVoidRequests phase after
 //          pendingSales (sale must exist server-side before a void
 //          request can reference it). syncVoidRequestRecord posts
@@ -27,7 +33,11 @@ import {
   markAsSyncFailed,
   removeSyncedRecords,
 } from '../db/localDB';
-import { upsertDebtorIntoReplica } from '../db/replicaRepository';
+import {
+  upsertDebtorIntoReplica,
+  pullExpenses,
+  upsertExpenseIntoReplica,
+} from '../db/replicaRepository';
 
 const SYNC_ENDPOINTS = {
   offlineCustomers: '/customers',
@@ -378,6 +388,20 @@ async function syncVoidRequestRecord(record) {
   return api.post(`/sales/${saleId}/void-request`, { reason, clientId });
 }
 
+// ─────────────────────────── syncExpenseRecord (v2.2.0) ───────────────────────────
+async function syncExpenseRecord(record) {
+  const response = await api.post('/expenses', stripLocalFields(record));
+  const saved = response?.data?.data;
+  if (saved?.id != null) {
+    try {
+      await upsertExpenseIntoReplica(saved);
+    } catch (e) {
+      console.log('[Sync] Expense replica upsert failed (pull will correct):', e.message);
+    }
+  }
+  return response;
+}
+
 // ─────────────────────────── Main: syncPendingData ───────────────────────────
 export const syncPendingData = async () => {
   if (!navigator.onLine) {
@@ -423,6 +447,10 @@ export const syncPendingData = async () => {
               await syncVoidRequestRecord(record);
               await markAsSynced(tableName, record.id);
               console.log(`[Sync] Synced ${tableName} record: ${record.id}`);
+            } else if (tableName === 'pendingExpenses') {
+              await syncExpenseRecord(record);
+              await markAsSynced(tableName, record.id);
+              console.log(`[Sync] Synced ${tableName} record: ${record.id}`);
             } else {
               await api.post(endpoint, stripLocalFields(record));
               await markAsSynced(tableName, record.id);
@@ -443,6 +471,17 @@ export const syncPendingData = async () => {
                 await markAsSyncFailed(tableName, record.id, errorMessage);
               } else {
                 console.warn(`[Sync] ${tableName} ${record.id} duplicate on server — marking synced.`);
+                // v2.2.0: expense duplicate returns existing server row.
+                if (tableName === 'pendingExpenses') {
+                  const existing = error.response?.data?.data;
+                  if (existing?.id != null) {
+                    try {
+                      await upsertExpenseIntoReplica(existing);
+                    } catch (e) {
+                      console.log('[Sync] Expense 409 replica upsert failed (pull will correct):', e.message);
+                    }
+                  }
+                }
                 await markAsSynced(tableName, record.id);
               }
               continue;
@@ -481,6 +520,18 @@ export const syncPendingData = async () => {
         console.error(`[Sync] Failed to process table ${tableName}:`, err);
       }
     }
+
+    // v2.2.0: refresh expenses replica after push so edits/deletes
+    // from other devices land. Failure never breaks sync.
+    try {
+      const { upserted, deleted } = await pullExpenses();
+      if (upserted || deleted) {
+        console.log(`[Sync] Expenses pull: ${upserted} upserted, ${deleted} deleted.`);
+      }
+    } catch (e) {
+      console.log('[Sync] Expenses pull failed (will retry next sync):', e.message);
+    }
+
     console.log('[Sync] Sync process finished.');
   } finally {
     isSyncing = false;

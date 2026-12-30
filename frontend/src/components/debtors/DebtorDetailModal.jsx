@@ -1,37 +1,82 @@
 // frontend/src/components/debtors/DebtorDetailModal.jsx
+// v1.2.2 — Ledger labels: Total Owed → Total Credit Given,
+//          Amount Paid → Total Paid (cumulative, migration 047).
+// v1.2.1 — Last Payment shows amount under date when present.
+// v1.2.0 — Hardened: created_at fallbacks, invalid-date guard,
+//          money decimals, overdue by local date.
 // v1.1.0-prod — Adds Internal Comments section.
 
 import { X, User, Calendar, CreditCard, Trash2, FileText, Phone } from 'lucide-react';
-import CommentSection from '../Comments/CommentSection'; // ★ NEW
+import CommentSection from '../Comments/CommentSection';
 
 const DebtorDetailModal = ({ isOpen, onClose, debtor, onPaymentClick, onDeleteClick }) => {
   if (!isOpen || !debtor) return null;
 
   const formatDate = (date) => {
     if (!date) return 'N/A';
-    return new Date(date).toLocaleDateString('en-NG', {
+    const d = new Date(date);
+    if (Number.isNaN(d.getTime())) return 'N/A';
+    return d.toLocaleDateString('en-NG', {
       year: 'numeric',
       month: 'short',
-      day: 'numeric'
+      day: 'numeric',
     });
   };
 
   const formatCurrency = (value) => {
-    return new Intl.NumberFormat('en-NG').format(value);
+    return (Number(value) || 0).toLocaleString('en-NG', {
+      minimumFractionDigits: 2,
+      maximumFractionDigits: 2,
+    });
   };
 
+  const localToday = () => {
+    const d = new Date();
+    const month = String(d.getMonth() + 1).padStart(2, '0');
+    const day = String(d.getDate()).padStart(2, '0');
+    return `${d.getFullYear()}-${month}-${day}`;
+  };
+
+  const balance = Number(debtor.balance_remaining) || 0;
+  const createdAt =
+    debtor.created_at || debtor.createdAt || debtor.date_created || null;
+  const lastPaymentDate =
+    debtor.last_payment_date ||
+    debtor.lastPaymentDate ||
+    debtor.last_payment_at ||
+    debtor.lastPaymentAt ||
+    null;
+  // ★ v1.2.1
+  const lastPaymentAmountRaw =
+    debtor.last_payment_amount ?? debtor.lastPaymentAmount ?? null;
+  const lastPaymentAmount =
+    lastPaymentAmountRaw != null ? Number(lastPaymentAmountRaw) : null;
+
   const getStatusBadge = (debtor) => {
-    if (debtor.balance_remaining <= 0 || debtor.status === 'PAID') {
-      return { label: 'Paid', color: 'bg-green-100 text-green-700 dark:bg-green-900/30 dark:text-green-400', icon: '✅' };
+    if (balance <= 0 || debtor.status === 'PAID') {
+      return {
+        label: 'Paid',
+        color: 'bg-green-100 text-green-700 dark:bg-green-900/30 dark:text-green-400',
+        icon: '✅',
+      };
     }
-    if (debtor.status === 'OVERDUE' || (debtor.due_date && new Date(debtor.due_date) < new Date())) {
-      return { label: 'Overdue', color: 'bg-red-100 text-red-700 dark:bg-red-900/30 dark:text-red-400', icon: '🔴' };
+    const dueStr = debtor.due_date ? String(debtor.due_date).slice(0, 10) : null;
+    if (debtor.status === 'OVERDUE' || (dueStr && dueStr < localToday())) {
+      return {
+        label: 'Overdue',
+        color: 'bg-red-100 text-red-700 dark:bg-red-900/30 dark:text-red-400',
+        icon: '🔴',
+      };
     }
-    return { label: 'Active', color: 'bg-yellow-100 text-yellow-700 dark:bg-yellow-900/30 dark:text-yellow-400', icon: '🟡' };
+    return {
+      label: 'Active',
+      color: 'bg-yellow-100 text-yellow-700 dark:bg-yellow-900/30 dark:text-yellow-400',
+      icon: '🟡',
+    };
   };
 
   const status = getStatusBadge(debtor);
-  const isPaid = debtor.balance_remaining <= 0 || debtor.status === 'PAID';
+  const isPaid = balance <= 0 || debtor.status === 'PAID';
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
@@ -80,21 +125,29 @@ const DebtorDetailModal = ({ isOpen, onClose, debtor, onPaymentClick, onDeleteCl
           {/* Financial Summary */}
           <div className="grid grid-cols-3 gap-4 p-4 bg-gray-50 dark:bg-slate-700 rounded-lg">
             <div>
-              <p className="text-xs text-gray-500 dark:text-gray-400">Total Owed</p>
+              {/* ★ v1.2.2 */}
+              <p className="text-xs text-gray-500 dark:text-gray-400">Total Credit Given</p>
               <p className="font-bold text-gray-900 dark:text-white">
-                ₦{formatCurrency(debtor.total_owed || 0)}
+                ₦{formatCurrency(debtor.total_owed)}
               </p>
             </div>
             <div>
-              <p className="text-xs text-gray-500 dark:text-gray-400">Amount Paid</p>
+              {/* ★ v1.2.2 */}
+              <p className="text-xs text-gray-500 dark:text-gray-400">Total Paid</p>
               <p className="font-bold text-green-600 dark:text-green-400">
-                ₦{formatCurrency(debtor.amount_paid || 0)}
+                ₦{formatCurrency(debtor.amount_paid)}
               </p>
             </div>
             <div>
               <p className="text-xs text-gray-500 dark:text-gray-400">Balance</p>
-              <p className={`font-bold ${debtor.balance_remaining > 0 ? 'text-red-600 dark:text-red-400' : 'text-green-600 dark:text-green-400'}`}>
-                ₦{formatCurrency(debtor.balance_remaining || 0)}
+              <p
+                className={`font-bold ${
+                  balance > 0
+                    ? 'text-red-600 dark:text-red-400'
+                    : 'text-green-600 dark:text-green-400'
+                }`}
+              >
+                ₦{formatCurrency(balance)}
               </p>
             </div>
           </div>
@@ -103,7 +156,9 @@ const DebtorDetailModal = ({ isOpen, onClose, debtor, onPaymentClick, onDeleteCl
           <div className="grid grid-cols-2 gap-4 p-4 bg-gray-50 dark:bg-slate-700 rounded-lg">
             <div>
               <p className="text-xs text-gray-500 dark:text-gray-400">Status</p>
-              <span className={`px-2 py-1 rounded-full text-xs font-medium inline-block mt-1 ${status.color}`}>
+              <span
+                className={`px-2 py-1 rounded-full text-xs font-medium inline-block mt-1 ${status.color}`}
+              >
                 {status.icon} {status.label}
               </span>
             </div>
@@ -116,15 +171,23 @@ const DebtorDetailModal = ({ isOpen, onClose, debtor, onPaymentClick, onDeleteCl
             </div>
             <div>
               <p className="text-xs text-gray-500 dark:text-gray-400">Created</p>
-              <p className="font-medium text-gray-900 dark:text-white">
-                {formatDate(debtor.created_at)}
+              <p className="font-medium text-gray-900 dark:text-white flex items-center gap-2">
+                <Calendar className="w-4 h-4 text-gray-400" />
+                {formatDate(createdAt)}
               </p>
             </div>
             <div>
               <p className="text-xs text-gray-500 dark:text-gray-400">Last Payment</p>
-              <p className="font-medium text-gray-900 dark:text-white">
-                {formatDate(debtor.last_payment_date)}
+              <p className="font-medium text-gray-900 dark:text-white flex items-center gap-2">
+                <Calendar className="w-4 h-4 text-gray-400" />
+                {formatDate(lastPaymentDate)}
               </p>
+              {/* ★ v1.2.1 */}
+              {lastPaymentAmount != null && (
+                <p className="font-bold text-green-600 dark:text-green-400 ml-6">
+                  ₦{formatCurrency(lastPaymentAmount)}
+                </p>
+              )}
             </div>
           </div>
 
@@ -149,7 +212,7 @@ const DebtorDetailModal = ({ isOpen, onClose, debtor, onPaymentClick, onDeleteCl
             </div>
           )}
 
-          {/* ★ NEW: Internal Comments */}
+          {/* Internal Comments */}
           <CommentSection entityType="DEBTOR" entityId={debtor.id} />
 
           {/* Action Buttons */}

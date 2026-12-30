@@ -1,12 +1,11 @@
 // src/application/services/reports/DailyReportService.js
-// v2.5.0 — Sale void/reversal aware (migration 045): reversal clones
-//          (is_reversal, negative amounts) net in top customers/products,
-//          salesCount is net (+1 sale, -1 reversal), key transactions
-//          label reversals SALE_REVERSAL. VOIDED sales never reach here
-//          (SaleRepository.findByDateRange is effective).
+// v2.5.1 — Reversal correction: salesCount counts non-reversal
+//          sales only (was net -1 per reversal), reversals shown
+//          separately: reversalsCount, reversalAmount.
+//          Revenue nets reversal via RevenueCalculator v2.2.0.
+//          Date string preserved, no UTC shift.
+// v2.5.0 — Sale void/reversal aware (migration 045).
 // v2.4.0-prod — Adds cashReceivedToday / cashPaidToday.
-//               Revenue and other-income come from RevenueCalculator.
-//               Business-scoped throughout. No silent swallows.
 
 const RevenueCalculator = require('./calculators/RevenueCalculator');
 const CogsCalculator = require('./calculators/CogsCalculator');
@@ -71,9 +70,40 @@ class DailyReportService {
         return isNaN(num) ? 0 : num;
     }
 
-    /**
-     * Aggregate Top 5 Customers by revenue from sales
-     */
+    _isReversal(sale) {
+        return Boolean(sale?.is_reversal) || this._safeNumber(sale?.total_price) < 0;
+    }
+
+    _dateStr(date) {
+        if (!date) {
+            const now = new Date();
+            return [
+                now.getFullYear(),
+                String(now.getMonth() + 1).padStart(2, '0'),
+                String(now.getDate()).padStart(2, '0'),
+            ].join('-');
+        }
+        if (typeof date === 'string' && /^\d{4}-\d{2}-\d{2}/.test(date)) {
+            return date.slice(0, 10);
+        }
+        const d = new Date(date);
+        return [
+            d.getFullYear(),
+            String(d.getMonth() + 1).padStart(2, '0'),
+            String(d.getDate()).padStart(2, '0'),
+        ].join('-');
+    }
+
+    _prevDateStr(dateStr) {
+        const [y, m, d] = dateStr.split('-').map(Number);
+        const prev = new Date(y, m - 1, d - 1);
+        return [
+            prev.getFullYear(),
+            String(prev.getMonth() + 1).padStart(2, '0'),
+            String(prev.getDate()).padStart(2, '0'),
+        ].join('-');
+    }
+
     _getTopCustomers(sales, limit = 5) {
         const map = {};
 
@@ -85,11 +115,13 @@ class DailyReportService {
                     totalRevenue: 0,
                     totalQuantity: 0,
                     salesCount: 0,
+                    reversalsCount: 0,
                 };
             }
             map[name].totalRevenue += this._safeNumber(sale.total_price);
             map[name].totalQuantity += this._safeNumber(sale.quantity);
-            map[name].salesCount += sale.is_reversal ? -1 : 1;
+            if (this._isReversal(sale)) map[name].reversalsCount += 1;
+            else map[name].salesCount += 1;
         }
 
         return Object.values(map)
@@ -101,16 +133,15 @@ class DailyReportService {
                 totalRevenue: Math.round(c.totalRevenue * 100) / 100,
                 totalQuantity: c.totalQuantity,
                 salesCount: c.salesCount,
+                reversalsCount: c.reversalsCount,
             }));
     }
 
-    /**
-     * Aggregate Top 5 Products by quantity sold (and revenue)
-     */
     _getTopProducts(sales, limit = 5) {
         const map = {};
 
         for (const sale of sales) {
+            const isReversal = this._isReversal(sale);
             if (sale.items && Array.isArray(sale.items) && sale.items.length > 0) {
                 for (const item of sale.items) {
                     const name = (item.name || item.itemName || 'Unknown Product').trim();
@@ -120,13 +151,15 @@ class DailyReportService {
                             quantitySold: 0,
                             totalRevenue: 0,
                             salesCount: 0,
+                            reversalsCount: 0,
                         };
                     }
                     const qty = this._safeNumber(item.quantity);
                     const price = this._safeNumber(item.sellingPrice || item.unitPrice || item.unit_price);
                     map[name].quantitySold += qty;
                     map[name].totalRevenue += qty * price;
-                    map[name].salesCount += sale.is_reversal ? -1 : 1;
+                    if (isReversal) map[name].reversalsCount += 1;
+                    else map[name].salesCount += 1;
                 }
             } else {
                 const name = (sale.item_name || 'Unknown Product').trim();
@@ -136,11 +169,13 @@ class DailyReportService {
                         quantitySold: 0,
                         totalRevenue: 0,
                         salesCount: 0,
+                        reversalsCount: 0,
                     };
                 }
                 map[name].quantitySold += this._safeNumber(sale.quantity);
                 map[name].totalRevenue += this._safeNumber(sale.total_price);
-                map[name].salesCount += sale.is_reversal ? -1 : 1;
+                if (isReversal) map[name].reversalsCount += 1;
+                else map[name].salesCount += 1;
             }
         }
 
@@ -153,18 +188,15 @@ class DailyReportService {
                 quantitySold: p.quantitySold,
                 totalRevenue: Math.round(p.totalRevenue * 100) / 100,
                 salesCount: p.salesCount,
+                reversalsCount: p.reversalsCount,
             }));
     }
 
     async generate({ userId, businessId, date }) {
         if (!businessId) throw new Error('DailyReportService: businessId is required');
 
-        const targetDate = date ? new Date(date) : new Date();
-        const dateStr = targetDate.toISOString().split('T')[0];
-
-        const prevDate = new Date(targetDate);
-        prevDate.setDate(prevDate.getDate() - 1);
-        const prevDateStr = prevDate.toISOString().split('T')[0];
+        const dateStr = this._dateStr(date);
+        const prevDateStr = this._prevDateStr(dateStr);
 
         // ===== TODAY =====
         const todayRevenue = await this.revenueCalculator.calculate({
@@ -177,7 +209,6 @@ class DailyReportService {
             startDate: dateStr, endDate: dateStr,
         });
 
-        // Expenses only — used for the P&L line and key-transactions list.
         const todayExpensesList = this._safeArray(
             await this.expenseRepository.findByDateRange(businessId, dateStr, dateStr)
         );
@@ -201,7 +232,6 @@ class DailyReportService {
             startDate: dateStr, endDate: dateStr,
         });
 
-        // NEW: cash received and paid today, from the payments ledger
         const todayCashFlow = await this.paymentRepository.getCashFlowForDate(businessId, dateStr);
 
         const todayAr = await this.arCalculator.calculate({
@@ -288,10 +318,18 @@ class DailyReportService {
             await this.purchaseRepository.findByDateRange(businessId, dateStr, dateStr)
         );
 
+        const salesCount = todaySales.filter(s => !this._isReversal(s)).length;
+        const reversalsCount = todaySales.filter(s => this._isReversal(s)).length;
+        const reversalAmount = Math.round(
+            todaySales
+                .filter(s => this._isReversal(s))
+                .reduce((sum, s) => sum + this._safeNumber(s.total_price), 0) * 100
+        ) / 100;
+
         const keyTransactions = [
             ...todaySales.map(s => ({
-                type: s.is_reversal ? 'SALE_REVERSAL' : 'SALE',
-                description: s.is_reversal
+                type: this._isReversal(s) ? 'SALE_REVERSAL' : 'SALE',
+                description: this._isReversal(s)
                     ? `Reversal: ${s.item_name || 'Sale'}`
                     : s.item_name || 'Sale',
                 amount: this._safeNumber(s.total_price),
@@ -321,7 +359,6 @@ class DailyReportService {
             (s, p) => s + this._safeNumber(p.total_cost), 0
         );
 
-        // ===== TOP 5 =====
         const topCustomers = this._getTopCustomers(todaySales, 5);
         const topProducts = this._getTopProducts(todaySales, 5);
 
@@ -330,9 +367,11 @@ class DailyReportService {
             previousDate: prevDateStr,
             today: {
                 revenue: todayCombinedRevenue,
-                salesCount: todaySales.reduce(
-                    (n, s) => n + (s.is_reversal ? -1 : 1), 0
-                ),
+                salesRevenue: todayPureSales,
+                grossSalesRevenue: this._safeNumber(todayRevenue.grossSalesRevenue),
+                reversalAmount,
+                salesCount,
+                reversalsCount,
                 cogs: todayCogs.totalCogs || 0,
                 grossProfit: todayProfit.grossProfit || 0,
                 grossMargin: todayProfit.grossMargin || 0,
