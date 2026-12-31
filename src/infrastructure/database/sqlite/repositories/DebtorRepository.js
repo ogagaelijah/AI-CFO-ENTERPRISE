@@ -1,11 +1,16 @@
 // src/infrastructure/database/sqlite/repositories/DebtorRepository.js
-// v3.9.2 — Last payment amount derived from payments ledger.
+// v3.9.3 - Phone persisted to customer_phone column (migration 042).
+//          create() INSERT includes customer_phone ($15) from
+//          debtorData.phone/customer_phone. _hydrate phone falls
+//          back to row.customer_phone before joined customer phone.
+//          update() allows customer_phone, maps data.phone to it.
+// v3.9.2 - Last payment amount derived from payments ledger.
 //          SELECT_WITH_CUSTOMER LEFT JOIN LATERAL latest DEBTOR payment
-//          (RECEIVED/IN) → last_payment_amount + last_payment_at.
+//          (RECEIVED/IN) -> last_payment_amount + last_payment_at.
 //          Also joins customers.phone. _hydrate exposes phone,
-//          last_payment_amount, last_payment_date (ledger → column fallback).
+//          last_payment_amount, last_payment_date (ledger -> column fallback).
 //          No migration, history backfills automatically.
-// v3.9.1 — M7 gate: offline-replica support.
+// v3.9.1 - M7 gate: offline-replica support.
 //          deleteByReference soft delete, findByBusinessIdSince expanding window.
 
 const BaseRepository = require('./BaseRepository');
@@ -51,7 +56,7 @@ class DebtorRepository extends BaseRepository {
         return {
             ...rest,
             customer_name: resolvedName,
-            phone: row.phone ?? joined_customer_phone ?? null,
+            phone: row.phone ?? row.customer_phone ?? joined_customer_phone ?? null,
             due_date: toDateOnly(row.due_date),
             last_payment_date: toDateOnly(last_payment_at || row.last_payment_date),
             last_payment_amount:
@@ -93,8 +98,8 @@ class DebtorRepository extends BaseRepository {
             `INSERT INTO debtors (
                 user_id, business_id, customer_name, total_owed, amount_paid, balance_remaining,
                 status, due_date, customer_id, customer_type,
-                reference_type, reference_id, notes, client_id
-            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+                reference_type, reference_id, notes, client_id, customer_phone
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
             ON CONFLICT DO NOTHING
             RETURNING id`,
             [
@@ -115,6 +120,7 @@ class DebtorRepository extends BaseRepository {
                 debtorData.reference_id ?? debtorData.referenceId ?? null,
                 debtorData.notes || null,
                 clientId,
+                debtorData.phone ?? debtorData.customer_phone ?? null,
             ]
         );
 
@@ -430,20 +436,25 @@ class DebtorRepository extends BaseRepository {
         const values = [];
         let i = 1;
 
+        const normalized = { ...data };
+        if (normalized.customer_phone === undefined && normalized.phone !== undefined) {
+            normalized.customer_phone = normalized.phone;
+        }
+
         const allowed = [
-            'customer_name', 'customer_id', 'customer_type',
+            'customer_name', 'customer_id', 'customer_type', 'customer_phone',
             'total_owed', 'amount_paid', 'balance_remaining',
             'status', 'due_date', 'reference_type', 'reference_id',
             'notes', 'last_payment_date', 'business_id', 'user_id',
         ];
 
         for (const key of allowed) {
-            if (data[key] !== undefined) {
+            if (normalized[key] !== undefined) {
                 fields.push(`${key} = $${i++}`);
                 if (key === 'due_date') {
-                    values.push(toDateOnly(data[key]));
+                    values.push(toDateOnly(normalized[key]));
                 } else {
-                    values.push(data[key]);
+                    values.push(normalized[key]);
                 }
             }
         }

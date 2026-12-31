@@ -1,28 +1,34 @@
 // frontend/src/services/syncService.js
-// v2.2.0 — Expenses replica: pendingExpenses POST response upserted
-//          into expenses replica; 409 duplicate upserts server row
-//          from error body; pullExpenses() after push phases
-//          (failure logged, never breaks sync). clientId already
-//          sent via stripLocalFields (record.id) — expenseRoutes
-//          v1.3.0 makes replay idempotent.
-// v2.1.0 — Sale void/reversal: pendingVoidRequests phase after
-//          pendingSales (sale must exist server-side before a void
-//          request can reference it). syncVoidRequestRecord posts
-//          /sales/:saleId/void-request { reason, clientId } — clientId
-//          makes replay idempotent, 409 duplicate marks synced.
-//          404 (sale gone) / 403 (role) are terminal failed, no retry.
-// v2.0.1 — Phase M6-W: full web sync engine. Mirrors mobile syncService v2.1.8.
-//          - Phase order (M7.1): offlineCustomers → pendingInventory (non-delete)
-//            → pendingSales → pendingDebtorPayments → pendingExpenses
-//            → pendingInventory (delete only).
-//          - Inventory op routing, debtor payment, stripLocalFields,
-//            error handling as v2.0.0.
-//          - v2.0.1 fixes: rewriteLocalId handles flat pendingSales rows
-//            (web addLocalRecord stores items at top level, no payload);
-//            DELETE local-drop only if no pending CREATE for that localId
-//            (else delete would be lost); packs string-JSON parse +
-//            id-type coercion in replica delete.
-//          Preserves v1.1.0: existing 3-table POST, isSyncing, 401 stop.
+// v2.7.0 - Failed-sale debtor cleanup (#3): derived debtor row
+//          already hides (queue = synced=0 only). Orphan payment
+//          fix: marker payment whose sale failed (synced=2) or
+//          was discarded terminal-fails instead of waiting
+//          forever. Sale retry success revives + rewrites it.
+// v2.6.0 - Payment against pending sale: Debtors queues payment
+//          with debtorId "pending_sale:<saleClientId>" +
+//          pendingSaleClientId. syncSaleRecord reads debtorId
+//          from POST /sales response (201 + duplicate 200) and
+//          rewrites matching pendingDebtorPayments to server id
+//          before pendingDebtorPayments phase runs. Payment
+//          still carrying marker throws waiting error, stays
+//          pending, never posts marker to server.
+// v2.5.0 - Debtors offline delete: pendingDebtorDeletes phase after
+//          pendingDebtorPayments. DELETE /debtors/:id, server soft
+//          delete is idempotent, 404 already-gone marks synced.
+//          400/403 terminal failed + snapshot restored to replica.
+// v2.4.0 - Debtors offline create: pendingDebtors phase before
+//          pendingDebtorPayments. POST /debtors idempotent on
+//          clientId, duplicate returns 200 existing. Response
+//          upserted, pending payment debtorId rewritten temp to
+//          server id. pullDebtors() after push phases.
+// v2.3.0 - Income replica: pendingIncome phase after pendingExpenses,
+//          POST response upserted; 409 duplicate upserts server row;
+//          pullIncome() after push phases.
+// v2.2.0 - Expenses replica: pendingExpenses POST response upserted;
+//          409 duplicate upserts server row; pullExpenses() after.
+// v2.1.0 - Sale void/reversal: pendingVoidRequests phase after
+//          pendingSales. 404/403 terminal failed, no retry.
+// v2.0.1 - Phase M6-W: full web sync engine.
 
 import api from './api';
 import {
@@ -35,15 +41,20 @@ import {
 } from '../db/localDB';
 import {
   upsertDebtorIntoReplica,
+  pullDebtors,
   pullExpenses,
   upsertExpenseIntoReplica,
+  pullIncome,
+  upsertIncomeIntoReplica,
 } from '../db/replicaRepository';
 
 const SYNC_ENDPOINTS = {
   offlineCustomers: '/customers',
   pendingInventory: '/inventory',
   pendingSales: '/sales',
+  pendingDebtors: '/debtors',
   pendingExpenses: '/expenses',
+  pendingIncome: '/income',
 };
 
 const PHASES = [
@@ -51,8 +62,11 @@ const PHASES = [
   'pendingInventory_non_delete',
   'pendingSales',
   'pendingVoidRequests',
+  'pendingDebtors',
   'pendingDebtorPayments',
+  'pendingDebtorDeletes',
   'pendingExpenses',
+  'pendingIncome',
   'pendingInventory_delete_only',
 ];
 
@@ -64,7 +78,8 @@ const stripLocalFields = (record) => {
   for (const [key, value] of Object.entries(payload || {})) {
     if (key === 'synced' || key === 'syncError' || key === 'id') continue;
     if (key.startsWith('_')) continue;
-    if (key === 'op' || key === 'localId' || key === 'serverId') continue;
+    if (key === 'op' || key === 'localId' || key === 'serverId' || key === 'tempId') continue;
+    if (key === 'pendingSaleClientId') continue;
     cleaned[key] = value;
   }
   const clientId = payload?.clientId || record?.clientId || record?.id;
@@ -88,7 +103,6 @@ function parseJsonArray(value) {
   } catch { return []; }
 }
 
-// ─────────────────────────── Replica upserts ───────────────────────────
 async function upsertInventoryReplica(item) {
   if (!item || item.id == null) return;
   if (item.deleted_at) {
@@ -127,7 +141,6 @@ async function deleteInventoryReplica(serverId) {
   await db.inventory.delete(String(serverId));
 }
 
-// ─────────────────────────── rewriteLocalId ───────────────────────────
 export async function rewriteLocalId(localId, serverId) {
   if (!localId || serverId == null) return;
   const localStr = String(localId);
@@ -153,7 +166,6 @@ export async function rewriteLocalId(localId, serverId) {
     for (const row of rows) {
       const patch = {};
 
-      // Payload shape (pendingInventory, and any payload-style sale)
       if (row.payload && typeof row.payload === 'object') {
         const data = { ...row.payload };
         let changed = false;
@@ -174,7 +186,6 @@ export async function rewriteLocalId(localId, serverId) {
         if (changed) patch.payload = data;
       }
 
-      // Flat shape (web pendingSales: items / inventoryId at top level)
       if (row.inventoryId === localStr || row.inventory_id === localStr) {
         patch.inventoryId = serverVal;
         patch.inventory_id = serverVal;
@@ -205,7 +216,6 @@ export async function rewriteLocalId(localId, serverId) {
   }
 }
 
-// ─────────────────────────── getPendingSaleBaseQty ───────────────────────────
 export async function getPendingSaleBaseQty(serverId, localId) {
   try {
     const localStr = localId ? String(localId) : null;
@@ -254,7 +264,6 @@ export async function getPendingSaleBaseQty(serverId, localId) {
   }
 }
 
-// ─────────────────────────── syncInventoryRecord ───────────────────────────
 export async function syncInventoryRecord(record) {
   const op = getInventoryOp(record);
   const payload = stripLocalFields(record);
@@ -272,7 +281,7 @@ export async function syncInventoryRecord(record) {
     return response;
   }
   if (op === 'EDIT') {
-    if (serverId == null) throw new Error('EDIT needs serverId — CREATE must sync first');
+    if (serverId == null) throw new Error('EDIT needs serverId, CREATE must sync first');
     response = await api.put(`/inventory/${serverId}`, payload);
     const saved = response?.data?.data;
     if (saved?.id != null) await upsertInventoryReplica(saved);
@@ -280,8 +289,6 @@ export async function syncInventoryRecord(record) {
   }
   if (op === 'DELETE') {
     if (serverId == null) {
-      // Only drop locally if CREATE is not still pending. Otherwise the
-      // CREATE could succeed later and the delete would be lost.
       if (localId) {
         const pendingCreate = await db.pendingInventory
           .where('localId').equals(String(localId))
@@ -298,7 +305,7 @@ export async function syncInventoryRecord(record) {
     return response;
   }
   if (op === 'ADJUST') {
-    if (serverId == null) throw new Error('ADJUST needs serverId — CREATE must sync first');
+    if (serverId == null) throw new Error('ADJUST needs serverId, CREATE must sync first');
     let adjustment = payload.adjustment;
     const isSet = payload.adjustType === 'set' || payload.targetQty != null;
     if (isSet) {
@@ -306,7 +313,7 @@ export async function syncInventoryRecord(record) {
       if (!Number.isFinite(targetQty) || targetQty < 0) throw new Error('SET needs valid targetQty');
       const freshRes = await api.get(`/inventory/${serverId}`);
       const fresh = freshRes?.data?.data;
-      if (fresh == null || fresh.quantity == null) throw new Error('SET needs fresh qty — refetch failed');
+      if (fresh == null || fresh.quantity == null) throw new Error('SET needs fresh qty, refetch failed');
       const pendingSaleBaseQty = await getPendingSaleBaseQty(serverId, localId);
       adjustment = (targetQty + pendingSaleBaseQty) - Number(fresh.quantity);
     }
@@ -325,7 +332,7 @@ export async function syncInventoryRecord(record) {
     return response;
   }
   if (op === 'RESTOCK') {
-    if (serverId == null) throw new Error('RESTOCK needs serverId — CREATE must sync first');
+    if (serverId == null) throw new Error('RESTOCK needs serverId, CREATE must sync first');
     response = await api.post(`/inventory/${serverId}/add-stock`, {
       quantity: payload.quantity,
       soldUnit: payload.soldUnit ?? payload.sold_unit ?? null,
@@ -352,11 +359,99 @@ export async function syncInventoryRecord(record) {
   throw new Error(`Unknown inventory op: ${op}`);
 }
 
-// ─────────────────────────── syncDebtorPaymentRecord ───────────────────────────
+// v2.6.0, v2.7.0 revive failed
+async function rewritePendingDebtorPaymentsForSale(saleClientId, debtorId) {
+  if (!saleClientId || debtorId == null) return;
+  const marker = `pending_sale:${saleClientId}`;
+  const rows = await db.pendingDebtorPayments.where('synced').anyOf(0, 2).toArray();
+  for (const p of rows) {
+    const data = p?.data && typeof p.data === 'object' ? p.data : p;
+    const matches =
+      String(p.debtorId ?? data.debtorId ?? '') === marker ||
+      String(p.pendingSaleClientId ?? data.pendingSaleClientId ?? '') === String(saleClientId);
+    if (!matches) continue;
+    const patch = { debtorId, synced: 0, syncError: null };
+    if (p.payload && typeof p.payload === 'object') {
+      patch.payload = { ...p.payload, debtorId };
+    }
+    if (p.data && typeof p.data === 'object') {
+      patch.data = { ...p.data, debtorId };
+    }
+    await db.pendingDebtorPayments.update(p.id, patch);
+    console.log(`[Sync] Rewrote pending debtor payment ${p.id} to debtor ${debtorId}`);
+  }
+}
+
+// v2.6.0
+async function syncSaleRecord(record) {
+  const payload = stripLocalFields(record);
+  const response = await api.post('/sales', payload);
+  const debtorId = response?.data?.data?.debtorId ?? null;
+  if (debtorId != null && payload.clientId) {
+    await rewritePendingDebtorPaymentsForSale(payload.clientId, debtorId);
+  }
+  return response;
+}
+
+async function syncDebtorRecord(record) {
+  const data = record?.data && typeof record.data === 'object' ? record.data : record;
+  const clientId = data.clientId || data.client_id || record.clientId || record.id;
+  const tempId = record.tempId ?? data.tempId ?? null;
+  const response = await api.post('/debtors', {
+    customerName: data.customerName ?? data.customer_name ?? '',
+    phone: data.phone ?? null,
+    totalOwed: Number(data.totalOwed ?? data.total_owed) || 0,
+    dueDate: data.dueDate ?? data.due_date ?? null,
+    customerType: data.customerType ?? data.customer_type ?? 'CUSTOMER',
+    notes: data.notes || '',
+    clientId,
+  });
+  const saved = response?.data?.data || response?.data?.debtor;
+  if (saved?.id != null) {
+    if (tempId != null) {
+      const payments = await db.pendingDebtorPayments
+        .where('debtorId').equals(tempId)
+        .and((r) => r.synced === 0)
+        .toArray();
+      for (const p of payments) {
+        const patch = { debtorId: saved.id };
+        if (p.payload && typeof p.payload === 'object') {
+          patch.payload = { ...p.payload, debtorId: saved.id };
+        }
+        await db.pendingDebtorPayments.update(p.id, patch);
+      }
+    }
+    try {
+      await upsertDebtorIntoReplica(saved);
+    } catch (e) {
+      console.log('[Sync] Debtor replica upsert failed (pull will correct):', e.message);
+    }
+  }
+  return response;
+}
+
 async function syncDebtorPaymentRecord(record) {
   const data = record?.data && typeof record.data === 'object' ? record.data : record;
   const debtorId = record.debtorId ?? data.debtorId ?? data.debtor_id ?? null;
-  if (debtorId == null) throw new Error('Debtor payment needs debtorId — queue record corrupt');
+  if (debtorId == null) throw new Error('Debtor payment needs debtorId, queue record corrupt');
+  if (typeof debtorId === 'string' && debtorId.startsWith('pending_sale:')) {
+    const saleClientId = debtorId.slice('pending_sale:'.length);
+    const sales = await db.pendingSales.toArray();
+    const sale = sales.find(
+      (r) => String(r.id) === saleClientId || String(stripLocalFields(r).clientId) === saleClientId
+    );
+    if (sale && Number(sale.synced) === 0) {
+      throw new Error('Debtor payment waiting for pending sale to sync first');
+    }
+    throw Object.assign(
+      new Error(
+        sale
+          ? 'Payment cancelled: its sale failed to sync. Retry the sale to revive this payment.'
+          : 'Payment cancelled: its pending sale no longer exists.'
+      ),
+      { terminalFailed: true }
+    );
+  }
   const amount = Number(data.amount);
   if (!Number.isFinite(amount) || amount <= 0) throw new Error('Debtor payment needs amount > 0');
   const clientId = data.clientId || data.client_id || record.clientId || record.id;
@@ -377,18 +472,37 @@ async function syncDebtorPaymentRecord(record) {
   return response;
 }
 
-// ─────────────────────────── syncVoidRequestRecord ───────────────────────────
+async function syncDebtorDeleteRecord(record) {
+  const data = record?.data && typeof record.data === 'object' ? record.data : record;
+  const debtorId = record.debtorId ?? data.debtorId ?? data.debtor_id ?? null;
+  if (debtorId == null) throw new Error('Debtor delete needs debtorId, queue record corrupt');
+  const response = await api.delete(`/debtors/${debtorId}`);
+  await db.debtors.delete(Number(debtorId));
+  await db.debtors.delete(String(debtorId));
+  return response;
+}
+
+async function restoreDebtorSnapshot(record) {
+  const data = record?.data && typeof record.data === 'object' ? record.data : record;
+  const snap = data?.snapshot;
+  if (!snap || snap.id == null) return;
+  try {
+    await db.debtors.put({ ...snap, deleted_at: null, synced: 1 });
+  } catch (e) {
+    console.log('[Sync] Debtor snapshot restore failed:', e.message);
+  }
+}
+
 async function syncVoidRequestRecord(record) {
   const data = record?.data && typeof record.data === 'object' ? record.data : record;
   const saleId = record.saleId ?? data.saleId ?? data.sale_id ?? null;
-  if (saleId == null) throw new Error('Void request needs saleId — queue record corrupt');
+  if (saleId == null) throw new Error('Void request needs saleId, queue record corrupt');
   const reason = String(data.reason || '').trim();
   if (!reason) throw new Error('Void request needs a reason');
   const clientId = data.clientId || data.client_id || record.clientId || record.id;
   return api.post(`/sales/${saleId}/void-request`, { reason, clientId });
 }
 
-// ─────────────────────────── syncExpenseRecord (v2.2.0) ───────────────────────────
 async function syncExpenseRecord(record) {
   const response = await api.post('/expenses', stripLocalFields(record));
   const saved = response?.data?.data;
@@ -402,7 +516,19 @@ async function syncExpenseRecord(record) {
   return response;
 }
 
-// ─────────────────────────── Main: syncPendingData ───────────────────────────
+async function syncIncomeRecord(record) {
+  const response = await api.post('/income', stripLocalFields(record));
+  const saved = response?.data?.data;
+  if (saved?.id != null) {
+    try {
+      await upsertIncomeIntoReplica(saved);
+    } catch (e) {
+      console.log('[Sync] Income replica upsert failed (pull will correct):', e.message);
+    }
+  }
+  return response;
+}
+
 export const syncPendingData = async () => {
   if (!navigator.onLine) {
     console.log('[Sync] Browser is offline. Skipping sync.');
@@ -439,8 +565,20 @@ export const syncPendingData = async () => {
               await markAsSynced(tableName, record.id);
               if (res?._localDrop) console.log(`[Sync] Dropped local-only inventory ${record.id}`);
               else console.log(`[Sync] Synced ${tableName} record: ${record.id}`);
+            } else if (tableName === 'pendingSales') {
+              await syncSaleRecord(record);
+              await markAsSynced(tableName, record.id);
+              console.log(`[Sync] Synced ${tableName} record: ${record.id}`);
+            } else if (tableName === 'pendingDebtors') {
+              await syncDebtorRecord(record);
+              await markAsSynced(tableName, record.id);
+              console.log(`[Sync] Synced ${tableName} record: ${record.id}`);
             } else if (tableName === 'pendingDebtorPayments') {
               await syncDebtorPaymentRecord(record);
+              await markAsSynced(tableName, record.id);
+              console.log(`[Sync] Synced ${tableName} record: ${record.id}`);
+            } else if (tableName === 'pendingDebtorDeletes') {
+              await syncDebtorDeleteRecord(record);
               await markAsSynced(tableName, record.id);
               console.log(`[Sync] Synced ${tableName} record: ${record.id}`);
             } else if (tableName === 'pendingVoidRequests') {
@@ -449,6 +587,10 @@ export const syncPendingData = async () => {
               console.log(`[Sync] Synced ${tableName} record: ${record.id}`);
             } else if (tableName === 'pendingExpenses') {
               await syncExpenseRecord(record);
+              await markAsSynced(tableName, record.id);
+              console.log(`[Sync] Synced ${tableName} record: ${record.id}`);
+            } else if (tableName === 'pendingIncome') {
+              await syncIncomeRecord(record);
               await markAsSynced(tableName, record.id);
               console.log(`[Sync] Synced ${tableName} record: ${record.id}`);
             } else {
@@ -461,17 +603,38 @@ export const syncPendingData = async () => {
             const errorMessage = error.response?.data?.message || error.message;
             const errorCode = error.response?.data?.errorCode;
             if (status === 401) {
-              console.warn('[Sync] 401 Unauthorized — stopping sync. User needs to log in again.');
+              console.warn('[Sync] 401 Unauthorized, stopping sync. User needs to log in again.');
               return;
+            }
+            if (error.terminalFailed) {
+              console.warn(`[Sync] ${tableName} ${record.id} terminal: ${errorMessage}`);
+              await markAsSyncFailed(tableName, record.id, errorMessage);
+              continue;
             }
             if (status === 409) {
               const verdict = classify409(errorCode, errorMessage);
               if (verdict === 'failed') {
-                console.warn(`[Sync] ${tableName} ${record.id} insufficient stock — marking failed.`);
+                console.warn(`[Sync] ${tableName} ${record.id} insufficient stock, marking failed.`);
                 await markAsSyncFailed(tableName, record.id, errorMessage);
               } else {
-                console.warn(`[Sync] ${tableName} ${record.id} duplicate on server — marking synced.`);
-                // v2.2.0: expense duplicate returns existing server row.
+                console.warn(`[Sync] ${tableName} ${record.id} duplicate on server, marking synced.`);
+                if (tableName === 'pendingSales') {
+                  const debtorId = error.response?.data?.data?.debtorId ?? null;
+                  const saleClientId = stripLocalFields(record).clientId;
+                  if (debtorId != null && saleClientId) {
+                    await rewritePendingDebtorPaymentsForSale(saleClientId, debtorId);
+                  }
+                }
+                if (tableName === 'pendingDebtors') {
+                  const existing = error.response?.data?.data;
+                  if (existing?.id != null) {
+                    try {
+                      await upsertDebtorIntoReplica(existing);
+                    } catch (e) {
+                      console.log('[Sync] Debtor 409 replica upsert failed (pull will correct):', e.message);
+                    }
+                  }
+                }
                 if (tableName === 'pendingExpenses') {
                   const existing = error.response?.data?.data;
                   if (existing?.id != null) {
@@ -482,33 +645,48 @@ export const syncPendingData = async () => {
                     }
                   }
                 }
+                if (tableName === 'pendingIncome') {
+                  const existing = error.response?.data?.data;
+                  if (existing?.id != null) {
+                    try {
+                      await upsertIncomeIntoReplica(existing);
+                    } catch (e) {
+                      console.log('[Sync] Income 409 replica upsert failed (pull will correct):', e.message);
+                    }
+                  }
+                }
                 await markAsSynced(tableName, record.id);
               }
               continue;
             }
             if (status === 400) {
               console.warn(`[Sync] Validation failed for ${tableName} ${record.id}: ${errorMessage}`);
+              if (tableName === 'pendingDebtorDeletes') await restoreDebtorSnapshot(record);
+              await markAsSyncFailed(tableName, record.id, errorMessage);
+            } else if (status === 403 && tableName === 'pendingDebtorDeletes') {
+              console.warn(`[Sync] ${tableName} ${record.id} 403, role cannot delete debtor, marking failed.`);
+              await restoreDebtorSnapshot(record);
               await markAsSyncFailed(tableName, record.id, errorMessage);
             } else if (status === 403 && tableName === 'pendingVoidRequests') {
-              console.warn(`[Sync] ${tableName} ${record.id} 403 — role cannot request void, marking failed.`);
+              console.warn(`[Sync] ${tableName} ${record.id} 403, role cannot request void, marking failed.`);
               await markAsSyncFailed(tableName, record.id, errorMessage);
             } else if (status === 404 && tableName === 'pendingInventory') {
-              console.warn(`[Sync] ${tableName} ${record.id} 404 — already gone, marking synced.`);
+              console.warn(`[Sync] ${tableName} ${record.id} 404, already gone, marking synced.`);
               await markAsSynced(tableName, record.id);
             } else if (status === 404 && tableName === 'pendingDebtorPayments') {
-              console.warn(`[Sync] ${tableName} ${record.id} 404 — debtor gone, marking failed.`);
+              console.warn(`[Sync] ${tableName} ${record.id} 404, debtor gone, marking failed.`);
               await markAsSyncFailed(tableName, record.id, errorMessage);
             } else if (status === 404 && tableName === 'pendingVoidRequests') {
-              console.warn(`[Sync] ${tableName} ${record.id} 404 — sale gone, marking failed.`);
+              console.warn(`[Sync] ${tableName} ${record.id} 404, sale gone, marking failed.`);
               await markAsSyncFailed(tableName, record.id, errorMessage);
             } else if (status === 404 && tableName === 'pendingSales') {
               const msg = /product|inventory|not found/i.test(errorMessage || '')
-                ? 'Product deleted before sale synced — sale kept locally, not sent to server'
+                ? 'Product deleted before sale synced, sale kept locally, not sent to server'
                 : errorMessage || 'Sale target not found on server';
-              console.warn(`[Sync] ${tableName} ${record.id} 404 — ${msg}, marking failed.`);
+              console.warn(`[Sync] ${tableName} ${record.id} 404, ${msg}, marking failed.`);
               await markAsSyncFailed(tableName, record.id, msg);
             } else if (status === 404) {
-              console.warn(`[Sync] ${tableName} ${record.id} 404 — marking synced.`);
+              console.warn(`[Sync] ${tableName} ${record.id} 404, marking synced.`);
               await markAsSynced(tableName, record.id);
             } else {
               console.error(`[Sync] Network error for ${tableName} ${record.id}:`, errorMessage);
@@ -521,8 +699,15 @@ export const syncPendingData = async () => {
       }
     }
 
-    // v2.2.0: refresh expenses replica after push so edits/deletes
-    // from other devices land. Failure never breaks sync.
+    try {
+      const { upserted, deleted } = await pullDebtors();
+      if (upserted || deleted) {
+        console.log(`[Sync] Debtors pull: ${upserted} upserted, ${deleted} deleted.`);
+      }
+    } catch (e) {
+      console.log('[Sync] Debtors pull failed (will retry next sync):', e.message);
+    }
+
     try {
       const { upserted, deleted } = await pullExpenses();
       if (upserted || deleted) {
@@ -530,6 +715,15 @@ export const syncPendingData = async () => {
       }
     } catch (e) {
       console.log('[Sync] Expenses pull failed (will retry next sync):', e.message);
+    }
+
+    try {
+      const { upserted, deleted } = await pullIncome();
+      if (upserted || deleted) {
+        console.log(`[Sync] Income pull: ${upserted} upserted, ${deleted} deleted.`);
+      }
+    } catch (e) {
+      console.log('[Sync] Income pull failed (will retry next sync):', e.message);
     }
 
     console.log('[Sync] Sync process finished.');

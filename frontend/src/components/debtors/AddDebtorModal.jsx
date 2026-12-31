@@ -1,12 +1,16 @@
 // frontend/src/components/debtors/AddDebtorModal.jsx
-// v1.3.0 — Hardened: passes created debtor to parent (replica upsert),
+// v1.4.0 - Offline create: isOnline/onOfflineCreate props, clientId
+//          on every submit (server idempotent), network-error
+//          fallback queues with same clientId.
+// v1.3.0 - Hardened: passes created debtor to parent (replica upsert),
 //          silent-failure error, duplicate-submit lock, decimal-safe
 //          amount, local due date (no UTC shift), reset on open/close.
-// v1.2.0-prod — Replaces free-text date with Due Date dropdown (3, 7, 14, 30 days).
+// v1.2.0-prod - Replaces free-text date with Due Date dropdown (3, 7, 14, 30 days).
 
 import { useState, useEffect, useRef } from 'react';
 import { X, AlertCircle, CheckCircle } from 'lucide-react';
 import api from '../../services/api';
+import { generateUUID } from '../../db/localDB';
 import { useWriteGuard } from '../../hooks/useWriteGuard';
 import ReadOnlyBanner from '../common/ReadOnlyBanner';
 
@@ -20,7 +24,7 @@ const INITIAL_FORM = {
 
 const round2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
 
-const AddDebtorModal = ({ isOpen, onClose, onSuccess }) => {
+const AddDebtorModal = ({ isOpen, onClose, onSuccess, isOnline = true, onOfflineCreate }) => {
   const { canWrite, guardMessage } = useWriteGuard();
 
   const [formData, setFormData] = useState(INITIAL_FORM);
@@ -99,16 +103,38 @@ const AddDebtorModal = ({ isOpen, onClose, onSuccess }) => {
       String(dueDateObj.getDate()).padStart(2, '0'),
     ].join('-');
 
+    const payload = {
+      customerName,
+      phone: formData.phone.trim() || null,
+      totalOwed,
+      dueDate,
+      notes: formData.notes.trim() || '',
+      clientId: generateUUID(),
+    };
+
     setIsLoading(true);
 
+    const finishOffline = async () => {
+      if (!onOfflineCreate) throw new Error('Offline create not available');
+      const temp = await onOfflineCreate(payload);
+      setIsDone(true);
+      setSuccess('Saved offline, will sync when online');
+      timerRef.current = setTimeout(() => {
+        onSuccess?.(temp ? { ...temp, _offline: true } : { _offline: true });
+        onClose?.();
+        setFormData(INITIAL_FORM);
+        setSuccess('');
+        setIsDone(false);
+      }, 800);
+    };
+
     try {
-      const response = await api.post('/debtors', {
-        customerName,
-        phone: formData.phone.trim() || null,
-        totalOwed,
-        dueDate,
-        notes: formData.notes.trim() || '',
-      });
+      if (!isOnline) {
+        await finishOffline();
+        return;
+      }
+
+      const response = await api.post('/debtors', payload);
 
       if (!response.data?.success) {
         throw Object.assign(
@@ -121,7 +147,7 @@ const AddDebtorModal = ({ isOpen, onClose, onSuccess }) => {
         response.data?.debtor || response.data?.data || null;
 
       setIsDone(true);
-      setSuccess('✅ Debtor added successfully!');
+      setSuccess('Debtor added successfully!');
 
       timerRef.current = setTimeout(() => {
         onSuccess?.(created);
@@ -131,6 +157,14 @@ const AddDebtorModal = ({ isOpen, onClose, onSuccess }) => {
         setIsDone(false);
       }, 800);
     } catch (error) {
+      // Network error (no response): queue with same clientId,
+      // server replay is idempotent if it actually landed.
+      if (!error.response && onOfflineCreate) {
+        try {
+          await finishOffline();
+          return;
+        } catch {}
+      }
       setError(
         error.response?.data?.message ||
           error.message ||
@@ -229,7 +263,7 @@ const AddDebtorModal = ({ isOpen, onClose, onSuccess }) => {
           </div>
 
           <div>
-            <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">
+            <label className="block text-sm font-medium text-gray-700 dark:text-slate-300 mb-1">
               Payment Terms
             </label>
             <select
@@ -280,7 +314,7 @@ const AddDebtorModal = ({ isOpen, onClose, onSuccess }) => {
                   : 'bg-primary-600 hover:bg-primary-700 text-white'
               }`}
             >
-              {isLoading ? 'Adding...' : isDone ? 'Added ✅' : 'Add Debtor'}
+              {isLoading ? 'Adding...' : isDone ? 'Added' : 'Add Debtor'}
             </button>
           </div>
         </form>

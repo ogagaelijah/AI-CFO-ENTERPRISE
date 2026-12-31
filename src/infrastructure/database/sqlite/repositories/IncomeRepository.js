@@ -1,5 +1,7 @@
 // src/infrastructure/database/sqlite/repositories/IncomeRepository.js
-// v2.0.0-prod — Added reference_type / reference_id columns support.
+// v2.1.0-prod - Offline replica: client_id idempotent create,
+//               deleted_at soft delete, findSince incremental pull.
+// v2.0.0-prod - Added reference_type / reference_id columns support.
 //               New findByReference method for reconciling source documents.
 
 const BaseRepository = require('./BaseRepository');
@@ -13,8 +15,8 @@ class IncomeRepository extends BaseRepository {
         const result = await this._query(
             `INSERT INTO income (
                 user_id, business_id, source, amount, description, date,
-                reference_type, reference_id
-            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+                reference_type, reference_id, client_id
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
             RETURNING id`,
             [
                 incomeData.userId ?? incomeData.user_id ?? null,
@@ -23,16 +25,42 @@ class IncomeRepository extends BaseRepository {
                 incomeData.amount,
                 incomeData.description || null,
                 incomeData.date || new Date().toISOString().split('T')[0],
-                incomeData.referenceType || null,
-                incomeData.referenceId || null,
+                incomeData.referenceType ?? incomeData.reference_type ?? null,
+                incomeData.referenceId ?? incomeData.reference_id ?? null,
+                incomeData.clientId ?? incomeData.client_id ?? null,
             ]
         );
         return this.findById(result.rows[0].id);
     }
 
     async findById(id) {
-        const result = await this._query('SELECT * FROM income WHERE id = $1', [id]);
+        const result = await this._query(
+            'SELECT * FROM income WHERE id = $1 AND deleted_at IS NULL',
+            [id]
+        );
         return result.rows[0] || null;
+    }
+
+    async findByClientId(businessId, clientId) {
+        if (!clientId) return null;
+        const result = await this._query(
+            'SELECT * FROM income WHERE business_id = $1 AND client_id = $2',
+            [businessId, clientId]
+        );
+        return result.rows[0] || null;
+    }
+
+    // Incremental replica pull: includes soft-deleted tombstones.
+    async findSince(businessId, since, limit = 500) {
+        const lim = Math.min(Math.max(parseInt(limit) || 500, 1), 10000);
+        const result = await this._query(
+            `SELECT * FROM income
+             WHERE business_id = $1 AND (updated_at > $2 OR deleted_at > $2)
+             ORDER BY updated_at ASC
+             LIMIT $3`,
+            [businessId, since, lim]
+        );
+        return result.rows;
     }
 
     async findByReference(businessId, referenceType, referenceId) {
@@ -41,6 +69,7 @@ class IncomeRepository extends BaseRepository {
              WHERE business_id = $1
                AND reference_type = $2
                AND reference_id = $3
+               AND deleted_at IS NULL
              ORDER BY date DESC`,
             [businessId, referenceType, referenceId]
         );
@@ -48,7 +77,7 @@ class IncomeRepository extends BaseRepository {
     }
 
     async findByBusinessId(businessId, options = {}) {
-        let query = 'SELECT * FROM income WHERE business_id = $1';
+        let query = 'SELECT * FROM income WHERE business_id = $1 AND deleted_at IS NULL';
         const params = [businessId];
         let i = 2;
 
@@ -82,7 +111,7 @@ class IncomeRepository extends BaseRepository {
 
     async findByUserId(userId) {
         const result = await this._query(
-            'SELECT * FROM income WHERE user_id = $1 ORDER BY date DESC',
+            'SELECT * FROM income WHERE user_id = $1 AND deleted_at IS NULL ORDER BY date DESC',
             [userId]
         );
         return result.rows;
@@ -91,7 +120,7 @@ class IncomeRepository extends BaseRepository {
     async findByDateRange(businessId, startDate, endDate) {
         const result = await this._query(
             `SELECT * FROM income
-             WHERE business_id = $1 AND date BETWEEN $2 AND $3
+             WHERE business_id = $1 AND deleted_at IS NULL AND date BETWEEN $2 AND $3
              ORDER BY date DESC`,
             [businessId, startDate, endDate]
         );
@@ -101,7 +130,7 @@ class IncomeRepository extends BaseRepository {
     async findBySource(businessId, source) {
         const result = await this._query(
             `SELECT * FROM income
-             WHERE business_id = $1 AND source = $2
+             WHERE business_id = $1 AND deleted_at IS NULL AND source = $2
              ORDER BY date DESC`,
             [businessId, source]
         );
@@ -122,7 +151,7 @@ class IncomeRepository extends BaseRepository {
         const today = new Date().toISOString().split('T')[0];
         const result = await this._query(
             `SELECT * FROM income
-             WHERE business_id = $1 AND date = $2
+             WHERE business_id = $1 AND deleted_at IS NULL AND date = $2
              ORDER BY date DESC`,
             [businessId, today]
         );
@@ -137,7 +166,7 @@ class IncomeRepository extends BaseRepository {
                 COALESCE(AVG(amount), 0) as average_amount,
                 COUNT(DISTINCT source)::int as sources_used
              FROM income
-             WHERE business_id = $1`,
+             WHERE business_id = $1 AND deleted_at IS NULL`,
             [businessId]
         );
 
@@ -161,6 +190,7 @@ class IncomeRepository extends BaseRepository {
                 COUNT(DISTINCT source)::int as sources_used
              FROM income
              WHERE business_id = $1
+               AND deleted_at IS NULL
                AND date BETWEEN $2 AND $3`,
             [businessId, startDate, endDate]
         );
@@ -214,7 +244,7 @@ class IncomeRepository extends BaseRepository {
         values.push(id);
 
         const result = await this._query(
-            `UPDATE income SET ${fields.join(', ')} WHERE id = $${i}`,
+            `UPDATE income SET ${fields.join(', ')} WHERE id = $${i} AND deleted_at IS NULL`,
             values
         );
 
@@ -226,7 +256,10 @@ class IncomeRepository extends BaseRepository {
     }
 
     async delete(id) {
-        const result = await this._query('DELETE FROM income WHERE id = $1', [id]);
+        const result = await this._query(
+            'UPDATE income SET deleted_at = NOW(), updated_at = NOW() WHERE id = $1 AND deleted_at IS NULL',
+            [id]
+        );
         return result.rowCount > 0;
     }
 }

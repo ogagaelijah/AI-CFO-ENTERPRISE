@@ -1,5 +1,7 @@
 // frontend/src/components/Income/EditIncomeModal.jsx
-// v1.2.0-prod — Fixes empty input for amount.
+// v1.3.0 - Date sliced to YYYY-MM-DD (replica/server ISO timestamp
+//          blanked the date input).
+// v1.2.0-prod - Fixes empty input for amount.
 
 import { useState, useEffect } from 'react';
 import { X } from 'lucide-react';
@@ -9,7 +11,6 @@ import ReadOnlyBanner from '../common/ReadOnlyBanner';
 const EditIncomeModal = ({ isOpen, income, onSubmit, onClose, error, setError }) => {
   const { canWrite, guardMessage } = useWriteGuard();
 
-  // ★ FIXED: empty string for amount
   const [form, setForm] = useState({
     source: 'OTHER',
     amount: '',
@@ -23,7 +24,7 @@ const EditIncomeModal = ({ isOpen, income, onSubmit, onClose, error, setError })
         source: income.source || 'OTHER',
         amount: income.amount !== undefined ? income.amount : '',
         description: income.description || '',
-        date: income.date || new Date().toISOString().split('T')[0],
+        date: income.date ? String(income.date).slice(0, 10) : new Date().toISOString().split('T')[0],
       });
     }
   }, [income]);
@@ -33,13 +34,10 @@ const EditIncomeModal = ({ isOpen, income, onSubmit, onClose, error, setError })
   const handleSubmit = (e) => {
     e.preventDefault();
     if (!canWrite) return;
-    
-    // Convert to number before submitting
     const payload = {
       ...form,
       amount: parseFloat(form.amount) || 0,
     };
-    
     onSubmit(payload);
   };
 

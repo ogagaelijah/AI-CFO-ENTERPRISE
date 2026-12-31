@@ -1,16 +1,19 @@
 // frontend/src/pages/Debtors.jsx
-// v2.0.3 — Ledger labels: Total Owed → Total Credit Given,
-//          Owed → Credit Given, Paid → Total Paid (migration 047).
-// v2.0.2 — Offline optimistic payment sets last_payment_date +
-//          last_payment_amount.
-// v2.0.1 — Phase M6-W: offline-first replica-backed Debtors, hardened.
-//          - Read: replica-first (getDebtorsFromReplica) + pullAllReplicas on mount.
-//          - Search/pagination: client-side (works offline), URL search debounce.
-//          - Summary: global (all debtors), not changed by search.
-//          - Payment: online → POST /debtors/:id/payment with clientId;
-//            offline → pendingDebtorPayments queue + optimistic balance.
-//          - Create/Delete: online only (no offline queue for these).
-//          - Preserves v1.2.0: summary cards, row actions, modals.
+// v2.4.0 - Payment on pending-sale derived row: modal forced
+//          offline queue path, payment queued with debtorId
+//          "pending_sale:<saleClientId>" + pendingSaleClientId.
+//          syncService v2.6.0 rewrites to server debtorId after
+//          sale sync. Derived row subtracts queued payments.
+//          Delete still blocked on derived rows.
+// v2.3.0 - Offline delete: pendingDebtorDeletes queue + snapshot,
+//          replica row removed immediately, queued-delete rows
+//          filtered from list/summary. Temp/pending-sale blocked.
+// v2.2.0 - Pending PARTIAL/UNPAID offline sales derived into
+//          pending debtor rows (display only, from queue).
+// v2.1.0 - Offline create: pendingDebtors queue + temp replica row.
+// v2.0.3 - Ledger labels: Total Credit Given / Credit Given / Total Paid.
+// v2.0.2 - Offline optimistic payment sets last_payment_date + amount.
+// v2.0.1 - Phase M6-W: offline-first replica-backed Debtors.
 
 import { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import { useSearchParams } from 'react-router-dom';
@@ -32,15 +35,12 @@ import DebtorDetailModal from '../components/debtors/DebtorDetailModal';
 import DeleteDebtorModal from '../components/debtors/DeleteDebtorModal';
 
 const DEFAULT_LIMIT = 10;
-
 const round2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
-
 const formatMoney = (n) =>
   `₦${round2(n).toLocaleString('en-NG', {
     minimumFractionDigits: 2,
     maximumFractionDigits: 2,
   })}`;
-
 const localToday = () => {
   const d = new Date();
   const month = String(d.getMonth() + 1).padStart(2, '0');
@@ -56,23 +56,18 @@ const computeSummary = (rows) => {
   let active_count = 0;
   let paid_count = 0;
   let overdue_count = 0;
-
   for (const d of rows) {
     total_owed += Number(d.total_owed) || 0;
     total_paid += Number(d.amount_paid) || 0;
     total_outstanding += Number(d.balance_remaining) || 0;
-
     if ((Number(d.balance_remaining) || 0) <= 0 || d.status === 'PAID') {
       paid_count += 1;
       continue;
     }
-
-    // Overdue is a subset of active
     active_count += 1;
     const dueStr = d.due_date ? String(d.due_date).slice(0, 10) : null;
     if (dueStr && dueStr < todayStr) overdue_count += 1;
   }
-
   return {
     total_debtors: rows.length,
     total_owed: round2(total_owed),
@@ -85,28 +80,23 @@ const computeSummary = (rows) => {
 };
 
 const Debtors = () => {
-  useAuth();
-  const { isOnline, queue, syncQueue, addDebtorPaymentToQueue } = useOffline();
+  const { user } = useAuth();
+  const { isOnline, queue, syncQueue, addDebtorToQueue, addDebtorPaymentToQueue, addDebtorDeleteToQueue } = useOffline();
   const [searchParams, setSearchParams] = useSearchParams();
-
   const urlSearch = searchParams.get('search') || '';
   const [searchInput, setSearchInput] = useState(urlSearch);
-
   const [page, setPage] = useState(1);
   const [limit] = useState(DEFAULT_LIMIT);
   const [allRows, setAllRows] = useState([]);
   const [hasLoadedOnce, setHasLoadedOnce] = useState(false);
   const [loadError, setLoadError] = useState('');
-
   const [error, setError] = useState('');
   const [success, setSuccess] = useState('');
-
   const [addModalOpen, setAddModalOpen] = useState(false);
   const [paymentModalOpen, setPaymentModalOpen] = useState(false);
   const [detailModalOpen, setDetailModalOpen] = useState(false);
   const [deleteModalOpen, setDeleteModalOpen] = useState(false);
   const [selectedDebtor, setSelectedDebtor] = useState(null);
-
   const isOnlineRef = useRef(isOnline);
   isOnlineRef.current = isOnline;
 
@@ -116,7 +106,6 @@ const Debtors = () => {
     return () => clearTimeout(t);
   }, [success]);
 
-  // Search input → URL (debounced, preserves cursor)
   useEffect(() => {
     const t = setTimeout(() => {
       if (searchInput === urlSearch) return;
@@ -136,7 +125,6 @@ const Debtors = () => {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [searchInput]);
 
-  // URL → search input (back/forward, clear)
   useEffect(() => {
     if (urlSearch !== searchInput) setSearchInput(urlSearch);
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -165,7 +153,6 @@ const Debtors = () => {
     await readReplica();
   }, [readReplica]);
 
-  // Mount only: read replica, pull, re-read. Search must not pull.
   useEffect(() => {
     let alive = true;
     (async () => {
@@ -187,37 +174,131 @@ const Debtors = () => {
   const pendingByDebtor = useMemo(() => {
     const map = new Map();
     for (const q of queue || []) {
-      if (q._table !== 'pendingDebtorPayments') continue;
-      const id = q.debtorId ?? q.payload?.debtorId ?? q.data?.debtorId ?? q.debtor_id;
-      if (id != null) map.set(Number(id), (map.get(Number(id)) || 0) + 1);
+      if (q._table === 'pendingDebtorPayments') {
+        const id = q.debtorId ?? q.payload?.debtorId ?? q.data?.debtorId ?? q.debtor_id;
+        if (id != null) map.set(String(id), (map.get(String(id)) || 0) + 1);
+      } else if (q._table === 'pendingDebtors') {
+        const id = q.tempId ?? q.payload?.tempId ?? q.data?.tempId;
+        if (id != null) map.set(String(id), (map.get(String(id)) || 0) + 1);
+      }
     }
     return map;
   }, [queue]);
 
-  const pendingCount = useMemo(
-    () => (queue || []).filter((q) => q._table === 'pendingDebtorPayments').length,
-    [queue]
+  const pendingDeleteIds = useMemo(() => {
+    const ids = new Set();
+    for (const q of queue || []) {
+      if (q._table !== 'pendingDebtorDeletes') continue;
+      const id = q.debtorId ?? q.payload?.debtorId ?? q.data?.debtorId ?? q.debtor_id;
+      if (id != null) ids.add(Number(id));
+    }
+    return ids;
+  }, [queue]);
+
+  // v2.4.0: queued payments against pending sales, by saleClientId
+  const pendingSalePayments = useMemo(() => {
+    const map = new Map();
+    for (const q of queue || []) {
+      if (q._table !== 'pendingDebtorPayments') continue;
+      const d = q.data || q.payload || q;
+      const debtorId = q.debtorId ?? d.debtorId ?? null;
+      const saleClientId =
+        q.pendingSaleClientId ?? d.pendingSaleClientId ??
+        (typeof debtorId === 'string' && debtorId.startsWith('pending_sale:')
+          ? debtorId.slice('pending_sale:'.length)
+          : null);
+      if (!saleClientId) continue;
+      const amt = round2(d.amount ?? q.amount ?? 0);
+      const prev = map.get(String(saleClientId)) || { total: 0, count: 0 };
+      map.set(String(saleClientId), { total: round2(prev.total + amt), count: prev.count + 1 });
+    }
+    return map;
+  }, [queue]);
+
+  const pendingSaleDebtors = useMemo(() => {
+    const rows = [];
+    for (const q of queue || []) {
+      if (q._table !== 'pendingSales') continue;
+      const d = q.data || q;
+      const status = String(d.paymentStatus || d.payment_status || '').toUpperCase();
+      if (status !== 'PARTIAL' && status !== 'UNPAID') continue;
+
+      const saleClientId = d.clientId || q.clientId || q.id;
+      const itemsTotal = (d._displayItems || d.items || []).reduce(
+        (sum, it) => sum + (Number(it.quantity) || 0) * (Number(it.sellingPrice) || 0),
+        0
+      );
+      const total = round2(d._displayTotal ?? d.totalRevenue ?? itemsTotal);
+      const paidAtSale = status === 'PARTIAL' ? round2(d.amountPaid ?? d.amount_paid ?? 0) : 0;
+      const queued = pendingSalePayments.get(String(saleClientId)) || { total: 0, count: 0 };
+      const paid = round2(Math.min(total, paidAtSale + queued.total));
+      const balance = round2(Math.max(0, total - paid));
+      if (!(balance > 0) && queued.count === 0) continue;
+
+      const saleDateRaw = d.saleDate || d.date || q.createdAt || new Date().toISOString();
+      const due = new Date(saleDateRaw);
+      if (!Number.isNaN(due.getTime())) {
+        due.setDate(due.getDate() + (Number(d.dueDays ?? 3) || 0));
+      }
+
+      rows.push({
+        id: `pending-sale-${q.id}`,
+        business_id: d.businessId || user?.businessId || user?.id || null,
+        customer_name: d.customerName || d.customer_name || 'Walk-in',
+        customer_id: null,
+        customer_type: 'CUSTOMER',
+        phone: d.customerPhone || d.phone || null,
+        total_owed: total,
+        amount_paid: paid,
+        balance_remaining: balance,
+        status: balance <= 0 ? 'PAID' : 'ACTIVE',
+        due_date: Number.isNaN(due.getTime()) ? null : due.toISOString().slice(0, 10),
+        last_payment_date: paid > 0 ? String(saleDateRaw).slice(0, 10) : null,
+        last_payment_amount: queued.total > 0 ? queued.total : paid > 0 ? paid : null,
+        reference_type: 'SALE',
+        reference_id: null,
+        notes: d.notes || '',
+        client_id: saleClientId,
+        created_at: q.createdAt || saleDateRaw,
+        updated_at: q.createdAt || saleDateRaw,
+        deleted_at: null,
+        synced: 0,
+        _fromPendingSale: true,
+        _queueId: q.id,
+        _saleClientId: saleClientId,
+      });
+    }
+    return rows;
+  }, [queue, user, pendingSalePayments]);
+
+  const displayRows = useMemo(
+    () => [...pendingSaleDebtors, ...allRows].filter((d) => !pendingDeleteIds.has(Number(d.id))),
+    [pendingSaleDebtors, allRows, pendingDeleteIds]
   );
 
-  // Re-read replica when pending count changes (queued or synced)
+  const pendingCount = useMemo(
+    () => (queue || []).filter(
+      (q) => q._table === 'pendingDebtorPayments' || q._table === 'pendingDebtors' || q._table === 'pendingDebtorDeletes'
+    ).length + pendingSaleDebtors.length,
+    [queue, pendingSaleDebtors]
+  );
+
   const prevQueueLenRef = useRef(pendingCount);
   useEffect(() => {
     if (prevQueueLenRef.current !== pendingCount) readReplica();
     prevQueueLenRef.current = pendingCount;
   }, [pendingCount, readReplica]);
 
-  // Client-side search (offline-safe)
   const filteredRows = useMemo(() => {
     const q = urlSearch.trim().toLowerCase();
-    if (!q) return allRows;
-    return allRows.filter((d) =>
+    if (!q) return displayRows;
+    return displayRows.filter((d) =>
       [d.customer_name, d.customer_type, d.phone].some((v) =>
         String(v || '').toLowerCase().includes(q)
       )
     );
-  }, [allRows, urlSearch]);
+  }, [displayRows, urlSearch]);
 
-  // Client-side pagination
   const total = filteredRows.length;
   const totalPages = Math.max(1, Math.ceil(total / limit));
   const safePage = Math.min(page, totalPages);
@@ -230,22 +311,66 @@ const Debtors = () => {
     hasNext: safePage < totalPages,
     hasPrev: safePage > 1,
   };
+  const summary = useMemo(() => computeSummary(displayRows), [displayRows]);
 
-  // Global summary, not search-filtered
-  const summary = useMemo(() => computeSummary(allRows), [allRows]);
+  const handleOfflineCreate = async (payload) => {
+    const tempId = -(Date.now() * 1000 + Math.floor(Math.random() * 1000));
+    const now = new Date().toISOString();
+    const row = {
+      id: tempId,
+      business_id: user?.businessId || user?.id || null,
+      customer_name: payload.customerName ?? '',
+      customer_id: null,
+      customer_type: payload.customerType || 'CUSTOMER',
+      phone: payload.phone ?? null,
+      total_owed: round2(payload.totalOwed),
+      amount_paid: 0,
+      balance_remaining: round2(payload.totalOwed),
+      status: 'ACTIVE',
+      due_date: payload.dueDate ?? null,
+      last_payment_date: null,
+      last_payment_amount: null,
+      reference_type: null,
+      reference_id: null,
+      notes: payload.notes || '',
+      client_id: payload.clientId,
+      created_at: now,
+      updated_at: now,
+      deleted_at: null,
+      synced: 0,
+    };
+    await db.debtors.put(row);
+    await addDebtorToQueue(
+      { ...payload, tempId },
+      { clientId: payload.clientId, tempId }
+    );
+    await readReplica();
+    return row;
+  };
 
   const handlePaymentSubmit = async ({ debtorId, amount, notes, paymentMethod, clientId, offline }) => {
     if (!offline) throw new Error('Online payment must be handled by modal');
-
     const amt = round2(amount);
     if (!(amt > 0)) throw new Error('Payment amount must be greater than 0');
+
+    // v2.4.0: pending-sale derived row has no server debtor id yet
+    if (selectedDebtor?._fromPendingSale) {
+      const saleClientId = selectedDebtor._saleClientId || selectedDebtor.client_id;
+      if (!saleClientId) throw new Error('Pending sale reference missing, cannot queue payment');
+      const marker = `pending_sale:${saleClientId}`;
+      await addDebtorPaymentToQueue(
+        { debtorId: marker, pendingSaleClientId: saleClientId, amount: amt, notes, paymentMethod, clientId },
+        { debtorId: marker, pendingSaleClientId: saleClientId, clientId }
+      );
+      await readReplica();
+      return;
+    }
 
     await addDebtorPaymentToQueue(
       { debtorId, amount: amt, notes, paymentMethod, clientId },
       { debtorId, clientId }
     );
 
-    // Optimistic balance, transactional
     await db.transaction('rw', db.debtors, async () => {
       const row = await db.debtors.get(Number(debtorId));
       if (!row) return;
@@ -258,7 +383,6 @@ const Debtors = () => {
         balance_remaining: nextBal,
         amount_paid: nextPaid,
         status: nextBal <= 0 ? 'PAID' : row.status === 'PAID' ? 'ACTIVE' : row.status || 'ACTIVE',
-        // ★ v2.0.2
         last_payment_date: new Date().toISOString(),
         last_payment_amount: amt,
         updated_at: new Date().toISOString(),
@@ -270,8 +394,25 @@ const Debtors = () => {
 
   const handleDeleteDebtor = async () => {
     if (!selectedDebtor) return;
+    if (selectedDebtor._fromPendingSale || Number(selectedDebtor.id) < 0 || Number(selectedDebtor.synced) === 0) {
+      setError('This debtor has not synced yet. Delete after sync.');
+      return;
+    }
     if (!isOnlineRef.current) {
-      setError('Deleting requires a connection.');
+      try {
+        const snapshot = await db.debtors.get(Number(selectedDebtor.id)) || { ...selectedDebtor };
+        await addDebtorDeleteToQueue(
+          { debtorId: Number(selectedDebtor.id), snapshot },
+          { debtorId: Number(selectedDebtor.id) }
+        );
+        await db.debtors.delete(Number(selectedDebtor.id));
+        setSuccess('Debtor deleted offline, will sync when online.');
+        setDeleteModalOpen(false);
+        setSelectedDebtor(null);
+        await readReplica();
+      } catch (error) {
+        setError(error.message || 'Failed to delete debtor offline');
+      }
       return;
     }
     try {
@@ -280,7 +421,7 @@ const Debtors = () => {
         throw new Error(response.data?.message || 'Failed to delete debtor');
       }
       await db.debtors.delete(Number(selectedDebtor.id));
-      setSuccess('✅ Debtor deleted successfully!');
+      setSuccess('Debtor deleted successfully!');
       setDeleteModalOpen(false);
       setSelectedDebtor(null);
       await refresh();
@@ -309,7 +450,7 @@ const Debtors = () => {
       return {
         label: 'Paid',
         color: 'bg-green-100 text-green-700 dark:bg-green-900/30 dark:text-green-400',
-        icon: '✅',
+        icon: '',
       };
     }
     const dueStr = debtor.due_date ? String(debtor.due_date).slice(0, 10) : null;
@@ -317,13 +458,13 @@ const Debtors = () => {
       return {
         label: 'Overdue',
         color: 'bg-red-100 text-red-700 dark:bg-red-900/30 dark:text-red-400',
-        icon: '🔴',
+        icon: '',
       };
     }
     return {
       label: 'Active',
       color: 'bg-yellow-100 text-yellow-700 dark:bg-yellow-900/30 dark:text-yellow-400',
-      icon: '🟡',
+      icon: '',
     };
   };
 
@@ -356,13 +497,7 @@ const Debtors = () => {
         subtitle="Customers who owe you money"
         actions={
           <button
-            onClick={() => {
-              if (!isOnline) {
-                setError('Adding a debtor requires a connection.');
-                return;
-              }
-              setAddModalOpen(true);
-            }}
+            onClick={() => setAddModalOpen(true)}
             className="flex items-center space-x-2 px-4 py-2 bg-primary-600 hover:bg-primary-700 text-white rounded-lg transition"
           >
             <Plus className="w-5 h-5" />
@@ -374,7 +509,7 @@ const Debtors = () => {
       {(!isOnline || pendingCount > 0) && (
         <div className="bg-amber-50 dark:bg-amber-900/20 border border-amber-200 dark:border-amber-800 text-amber-800 dark:text-amber-300 px-4 py-3 rounded-lg flex items-center justify-between">
           <span>
-            {!isOnline ? 'Offline — showing saved debtors.' : 'Pending debtor payments waiting to sync.'}
+            {!isOnline ? 'Offline, showing saved debtors.' : 'Pending debtor changes waiting to sync.'}
             {pendingCount > 0 && ` (${pendingCount} pending)`}
           </span>
           {isOnline && pendingCount > 0 && (
@@ -424,18 +559,15 @@ const Debtors = () => {
             {summary.active_count || 0}
           </p>
         </div>
-
         <div className="bg-white dark:bg-slate-800 rounded-xl shadow-sm border border-gray-200 dark:border-slate-700 p-4">
           <div className="flex items-center space-x-2 text-gray-500 dark:text-gray-400">
             <DollarSign className="w-4 h-4" />
-            {/* ★ v2.0.3 */}
             <span className="text-xs">Total Credit Given</span>
           </div>
           <p className="text-xl font-bold text-gray-900 dark:text-white mt-1">
             {formatMoney(summary.total_owed)}
           </p>
         </div>
-
         <div className="bg-white dark:bg-slate-800 rounded-xl shadow-sm border border-gray-200 dark:border-slate-700 p-4">
           <div className="flex items-center space-x-2 text-gray-500 dark:text-gray-400">
             <TrendingDown className="w-4 h-4 text-red-500" />
@@ -445,7 +577,6 @@ const Debtors = () => {
             {formatMoney(summary.total_outstanding)}
           </p>
         </div>
-
         <div className="bg-white dark:bg-slate-800 rounded-xl shadow-sm border border-gray-200 dark:border-slate-700 p-4">
           <div className="flex items-center space-x-2 text-gray-500 dark:text-gray-400">
             <AlertTriangle className="w-4 h-4 text-yellow-500" />
@@ -493,27 +624,13 @@ const Debtors = () => {
           <table className="w-full">
             <thead className="bg-gray-50 dark:bg-slate-700">
               <tr>
-                <th className="px-4 py-3 text-left text-xs font-medium text-gray-500 dark:text-gray-400 uppercase tracking-wider">
-                  Customer
-                </th>
-                <th className="px-4 py-3 text-right text-xs font-medium text-gray-500 dark:text-gray-400 uppercase tracking-wider">
-                  Credit Given
-                </th>
-                <th className="px-4 py-3 text-right text-xs font-medium text-gray-500 dark:text-gray-400 uppercase tracking-wider">
-                  Total Paid
-                </th>
-                <th className="px-4 py-3 text-right text-xs font-medium text-gray-500 dark:text-gray-400 uppercase tracking-wider">
-                  Balance
-                </th>
-                <th className="px-4 py-3 text-left text-xs font-medium text-gray-500 dark:text-gray-400 uppercase tracking-wider">
-                  Status
-                </th>
-                <th className="px-4 py-3 text-left text-xs font-medium text-gray-500 dark:text-gray-400 uppercase tracking-wider">
-                  Due Date
-                </th>
-                <th className="px-4 py-3 text-right text-xs font-medium text-gray-500 dark:text-gray-400 uppercase tracking-wider">
-                  Actions
-                </th>
+                <th className="px-4 py-3 text-left text-xs font-medium text-gray-500 dark:text-gray-400 uppercase tracking-wider">Customer</th>
+                <th className="px-4 py-3 text-right text-xs font-medium text-gray-500 dark:text-gray-400 uppercase tracking-wider">Credit Given</th>
+                <th className="px-4 py-3 text-right text-xs font-medium text-gray-500 dark:text-gray-400 uppercase tracking-wider">Total Paid</th>
+                <th className="px-4 py-3 text-right text-xs font-medium text-gray-500 dark:text-gray-400 uppercase tracking-wider">Balance</th>
+                <th className="px-4 py-3 text-left text-xs font-medium text-gray-500 dark:text-gray-400 uppercase tracking-wider">Status</th>
+                <th className="px-4 py-3 text-left text-xs font-medium text-gray-500 dark:text-gray-400 uppercase tracking-wider">Due Date</th>
+                <th className="px-4 py-3 text-right text-xs font-medium text-gray-500 dark:text-gray-400 uppercase tracking-wider">Actions</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-gray-200 dark:divide-slate-700">
@@ -532,7 +649,10 @@ const Debtors = () => {
                       ? Math.ceil((new Date() - new Date(debtor.due_date)) / (1000 * 60 * 60 * 24))
                       : 0;
                   const isPaid = balance <= 0 || debtor.status === 'PAID';
-                  const pendingForDebtor = pendingByDebtor.get(Number(debtor.id)) || 0;
+                  const pendingForDebtor = debtor._fromPendingSale
+                    ? (pendingSalePayments.get(String(debtor._saleClientId))?.count || 0)
+                    : (pendingByDebtor.get(String(debtor.id)) || 0);
+                  const isPendingCreate = Number(debtor.synced) === 0;
 
                   return (
                     <tr key={debtor.id} className="hover:bg-gray-50 dark:hover:bg-slate-700/50 transition">
@@ -540,9 +660,9 @@ const Debtors = () => {
                         <div>
                           <p className="text-sm font-medium text-gray-900 dark:text-white">
                             {debtor.customer_name}
-                            {pendingForDebtor > 0 && (
+                            {(pendingForDebtor > 0 || isPendingCreate) && (
                               <span className="ml-2 px-2 py-0.5 rounded-full text-[11px] font-medium bg-amber-100 text-amber-700 dark:bg-amber-900/30 dark:text-amber-300">
-                                Pending {pendingForDebtor}
+                                Pending{pendingForDebtor > 1 ? ` ${pendingForDebtor}` : ''}
                               </span>
                             )}
                           </p>
@@ -559,19 +679,13 @@ const Debtors = () => {
                         {formatMoney(debtor.amount_paid)}
                       </td>
                       <td className="px-4 py-3 text-right">
-                        <span
-                          className={`text-sm font-medium ${
-                            balance > 0
-                              ? 'text-red-600 dark:text-red-400'
-                              : 'text-green-600 dark:text-green-400'
-                          }`}
-                        >
+                        <span className={`text-sm font-medium ${balance > 0 ? 'text-red-600 dark:text-red-400' : 'text-green-600 dark:text-green-400'}`}>
                           {formatMoney(balance)}
                         </span>
                       </td>
                       <td className="px-4 py-3 text-sm">
                         <span className={`px-2 py-1 rounded-full text-xs font-medium ${status.color}`}>
-                          {status.icon} {status.label}
+                          {status.label}
                           {status.label === 'Overdue' && daysOverdue > 0 && ` (${daysOverdue}d)`}
                         </span>
                       </td>
@@ -601,7 +715,7 @@ const Debtors = () => {
                             <CreditCard className="w-4 h-4" />
                           </button>
                         )}
-                        {isPaid && (
+                        {isPaid && !isPendingCreate && !debtor._fromPendingSale && (
                           <button
                             onClick={() => {
                               setSelectedDebtor(debtor);
@@ -630,13 +744,19 @@ const Debtors = () => {
       <AddDebtorModal
         isOpen={addModalOpen}
         onClose={() => setAddModalOpen(false)}
+        isOnline={isOnline}
+        onOfflineCreate={handleOfflineCreate}
         onSuccess={async (created) => {
-          if (created && created.id != null) {
-            try {
-              await upsertDebtorIntoReplica(created);
-            } catch {}
+          if (created?._offline) {
+            await readReplica();
+          } else {
+            if (created && created.id != null) {
+              try {
+                await upsertDebtorIntoReplica(created);
+              } catch {}
+            }
+            await refresh();
           }
-          await refresh();
           setAddModalOpen(false);
         }}
       />
@@ -663,7 +783,7 @@ const Debtors = () => {
         }}
         onOfflinePay={handlePaymentSubmit}
         debtor={selectedDebtor}
-        isOnline={isOnline}
+        isOnline={isOnline && !selectedDebtor?._fromPendingSale}
       />
 
       <DebtorDetailModal
@@ -678,6 +798,7 @@ const Debtors = () => {
           setPaymentModalOpen(true);
         }}
         onDeleteClick={() => {
+          if (selectedDebtor?._fromPendingSale) return;
           setDetailModalOpen(false);
           setDeleteModalOpen(true);
         }}

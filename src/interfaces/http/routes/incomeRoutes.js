@@ -1,7 +1,9 @@
 // src/interfaces/http/routes/incomeRoutes.js
-// v1.1.0-prod — Income is append-only: PUT and DELETE always return 405.
+// v1.2.0-prod - Offline replica: GET /?since= incremental pull,
+//               POST clientId idempotent create (409 + existing row).
+// v1.1.0-prod - Income is append-only: PUT and DELETE always return 405.
 //               POST requires OWNER/ADMIN/MANAGER.
-// v1.0.0-prod — Initial.
+// v1.0.0-prod - Initial.
 
 const express = require('express');
 const router = express.Router();
@@ -20,14 +22,28 @@ router.use(authMiddleware);
 
 // =============================================
 // GET /api/income
+// GET /api/income?since=<ISO>&limit=500  (offline replica pull)
 // =============================================
 router.get('/', async (req, res) => {
     try {
         const businessId = req.user.businessId;
-        const { startDate, endDate, source, limit, offset } = req.query;
+        const { startDate, endDate, source, limit, offset, since } = req.query;
 
         if (!businessId) {
             return res.status(400).json({ success: false, message: 'Business context required' });
+        }
+
+        if (since) {
+            const lim = Math.min(Math.max(parseInt(limit) || 500, 1), 10000);
+            const incomes = await incomeRepo.findSince(businessId, since, lim);
+            return res.json({
+                success: true,
+                serverTime: new Date().toISOString(),
+                data: {
+                    incomes: incomes || [],
+                    hasMore: (incomes || []).length >= lim,
+                },
+            });
         }
 
         let incomes;
@@ -41,8 +57,8 @@ router.get('/', async (req, res) => {
                 source,
                 startDate,
                 endDate,
-                limit: parseInt(limit) || 50,
-                offset: parseInt(offset) || 0,
+                limit: Math.min(Math.max(parseInt(limit) || 50, 1), 10000),
+                offset: Math.max(parseInt(offset) || 0, 0),
             });
         }
 
@@ -61,7 +77,7 @@ router.get('/', async (req, res) => {
             }
         });
     } catch (error) {
-        console.error('❌ Error fetching income:', error);
+        console.error('Error fetching income:', error);
         res.status(500).json({
             success: false,
             message: error.message || 'Failed to fetch income'
@@ -86,11 +102,11 @@ router.get('/today', async (req, res) => {
             data: {
                 incomes: incomes || [],
                 count: incomes.length,
-                total: incomes.reduce((sum, i) => sum + i.amount, 0)
+                total: incomes.reduce((sum, i) => sum + (Number(i.amount) || 0), 0)
             }
         });
     } catch (error) {
-        console.error('❌ Error fetching today income:', error);
+        console.error('Error fetching today income:', error);
         res.status(500).json({
             success: false,
             message: error.message || 'Failed to fetch today income'
@@ -127,7 +143,7 @@ router.get('/summary', async (req, res) => {
             }
         });
     } catch (error) {
-        console.error('❌ Error fetching income summary:', error);
+        console.error('Error fetching income summary:', error);
         res.status(500).json({
             success: false,
             message: error.message || 'Failed to fetch income summary'
@@ -136,26 +152,38 @@ router.get('/summary', async (req, res) => {
 });
 
 // =============================================
-// POST /api/income — OWNER / ADMIN / MANAGER
+// POST /api/income - OWNER / ADMIN / MANAGER
 // =============================================
 router.post(
     '/',
     requireRole('OWNER', 'ADMIN', 'MANAGER'),
     invalidateAfterWrite,
     async (req, res) => {
+        const businessId = req.user.businessId;
+        const clientId = req.body.clientId || req.body.client_id || null;
         try {
             const userId = req.user.id;
-            const businessId = req.user.businessId;
             const { source, amount, description, date } = req.body;
 
             if (!businessId) {
                 return res.status(400).json({ success: false, message: 'Business context required' });
             }
-            if (!source) {
+            if (!source || typeof source !== 'string' || !source.trim()) {
                 return res.status(400).json({ success: false, message: 'Source is required' });
             }
-            if (!amount || amount <= 0) {
+            if (!Number.isFinite(Number(amount)) || Number(amount) <= 0) {
                 return res.status(400).json({ success: false, message: 'Amount must be greater than 0' });
+            }
+
+            if (clientId) {
+                const existing = await incomeRepo.findByClientId(businessId, clientId);
+                if (existing) {
+                    return res.status(409).json({
+                        success: false,
+                        message: 'Income already recorded',
+                        data: existing,
+                    });
+                }
             }
 
             const result = await recordIncomeUseCase.execute({
@@ -165,6 +193,7 @@ router.post(
                 amount,
                 description: description || '',
                 date: date || new Date(),
+                clientId,
             });
 
             res.status(201).json({
@@ -173,7 +202,15 @@ router.post(
                 data: result
             });
         } catch (error) {
-            console.error('❌ Error recording income:', error);
+            if (error.code === '23505' && clientId) {
+                const existing = await incomeRepo.findByClientId(businessId, clientId).catch(() => null);
+                return res.status(409).json({
+                    success: false,
+                    message: 'Income already recorded',
+                    data: existing,
+                });
+            }
+            console.error('Error recording income:', error);
             res.status(500).json({
                 success: false,
                 message: error.message || 'Failed to record income'
@@ -195,19 +232,21 @@ router.get('/:id', async (req, res) => {
         if (!income) {
             return res.status(404).json({ success: false, message: 'Income record not found' });
         }
-        if (income.business_id !== businessId && income.user_id !== userId) {
+        const sameBusiness = income.business_id === businessId;
+        const legacyOwnRow = income.business_id == null && income.user_id === userId;
+        if (!sameBusiness && !legacyOwnRow) {
             return res.status(403).json({ success: false, message: 'Access denied' });
         }
 
         res.json({ success: true, data: income });
     } catch (error) {
-        console.error('❌ Error fetching income:', error);
+        console.error('Error fetching income:', error);
         res.status(500).json({ success: false, message: error.message || 'Failed to fetch income' });
     }
 });
 
 // =============================================
-// PUT /api/income/:id — BLOCKED (append-only)
+// PUT /api/income/:id - BLOCKED (append-only)
 // =============================================
 router.put('/:id', (req, res) => {
     res.status(405).json({
@@ -217,7 +256,7 @@ router.put('/:id', (req, res) => {
 });
 
 // =============================================
-// DELETE /api/income/:id — BLOCKED (append-only)
+// DELETE /api/income/:id - BLOCKED (append-only)
 // =============================================
 router.delete('/:id', (req, res) => {
     res.status(405).json({

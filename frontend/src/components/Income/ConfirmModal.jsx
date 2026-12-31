@@ -1,8 +1,12 @@
 // frontend/src/components/Income/ConfirmModal.jsx
+// v1.1.0 - Amount Number() before toLocaleString (string had no
+//          commas), offline save wording via useOffline.
 
 import { X, Loader2 } from 'lucide-react';
+import { useOffline } from '../../context/OfflineContext';
 
 const ConfirmModal = ({ isOpen, data, onConfirm, onCancel, submitting = false }) => {
+  const { isOnline } = useOffline();
   if (!isOpen) return null;
 
   const formatDate = (date) => {
@@ -34,7 +38,7 @@ const ConfirmModal = ({ isOpen, data, onConfirm, onCancel, submitting = false })
               <span className="font-medium">Source:</span> {data?.source || 'N/A'}
             </p>
             <p className="text-sm text-gray-600 dark:text-gray-300">
-              <span className="font-medium">Amount:</span> ₦{(data?.amount || 0).toLocaleString()}
+              <span className="font-medium">Amount:</span> ₦{(Number(data?.amount) || 0).toLocaleString()}
             </p>
             {data?.description && (
               <p className="text-sm text-gray-600 dark:text-gray-300">
@@ -47,7 +51,9 @@ const ConfirmModal = ({ isOpen, data, onConfirm, onCancel, submitting = false })
           </div>
 
           <p className="text-sm text-gray-500 dark:text-gray-400 text-center">
-            Are you sure you want to record this income?
+            {isOnline
+              ? 'Are you sure you want to record this income?'
+              : 'You are offline. This will be saved on this device and synced when connection returns.'}
           </p>
 
           <div className="flex space-x-3 pt-4 border-t border-gray-200 dark:border-slate-700">
@@ -68,10 +74,10 @@ const ConfirmModal = ({ isOpen, data, onConfirm, onCancel, submitting = false })
               {submitting ? (
                 <>
                   <Loader2 className="w-4 h-4 animate-spin" />
-                  <span>Recording...</span>
+                  <span>{isOnline ? 'Recording...' : 'Saving...'}</span>
                 </>
               ) : (
-                <span>Confirm Income</span>
+                <span>{isOnline ? 'Confirm Income' : 'Save Offline'}</span>
               )}
             </button>
           </div>

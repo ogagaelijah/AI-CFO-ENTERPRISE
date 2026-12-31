@@ -1,22 +1,31 @@
 // frontend/src/context/OfflineContext.jsx
+// v1.7.0 - Debtors offline delete queue: pendingDebtorDeletes in
+//          PENDING_TABLES, addDebtorDeleteToQueue. Failed/retry/
+//          discard/cancel cover it automatically via PENDING_TABLES.
+// v1.6.0 - Debtors offline create queue: pendingDebtors in
+//          PENDING_TABLES, addDebtorToQueue. Failed/retry/discard/
+//          cancel cover it automatically via PENDING_TABLES.
+// v1.5.0 - Income offline queue: pendingIncome in PENDING_TABLES,
+//          addIncomeToQueue. Failed/retry/discard/cancel cover it
+//          automatically via PENDING_TABLES.
 // v1.4.0 - Failed sync records (synced=2) surfaced: failedQueue,
 //          retryFailedRecord (reset to pending + sync),
 //          discardFailedRecord (delete). Fixes silent 409 drop:
 //          failed records were terminal with no UI.
 // v1.3.1 - Reconcile navigator.onLine every 5s in case online/offline
 //          event is missed (e.g. DevTools offline toggle).
-// v1.3.0 — Login transition fix: listen aicfo:auth-changed
+// v1.3.0 - Login transition fix: listen aicfo:auth-changed
 //          (dispatched by AuthContext v4.7+) and run boot sync
 //          after login. Was mount-only, so login from logged-out
 //          never pulled replicas until reconnect/foreground.
 //          Shared runBootSync with catch (was unhandled rejection).
-// v1.2.0 — Sale void/reversal: pendingVoidRequests queue
+// v1.2.0 - Sale void/reversal: pendingVoidRequests queue
 //          (addVoidRequestToQueue, counted in aggregate queue,
 //          cancelable via cancelPendingRecords).
-// v1.1.0 — cancelPendingRecords({ table: [ids] }): cancels PENDING
+// v1.1.0 - cancelPendingRecords({ table: [ids] }): cancels PENDING
 //          queue records (synced=0 only, enforced in localDB) and
 //          refreshes queue. For delete item + pending sales flow.
-// v1.0.3 — Phase M6-W: web offline context. Mirrors mobile OfflineContext v4.1.2.
+// v1.0.3 - Phase M6-W: web offline context. Mirrors mobile OfflineContext v4.1.2.
 //          - v1.0.1: token guard on every sync trigger (getStoredToken).
 //          - v1.0.2: addExpenseToQueue added (merge).
 //          - v1.0.3: foreground sync throttled 20s (industry staleTime
@@ -24,7 +33,7 @@
 //            manual syncQueue are NOT throttled.
 //          - Aggregate queue, add*ToQueue, syncQueue push-then-pull,
 //            online/offline, 800ms reconnect, 30s retry, visibility sync.
-//          - Boot (online + token): pending → syncQueue, else pullAllReplicas.
+//          - Boot (online + token): pending, syncQueue, else pullAllReplicas.
 
 import React, {
   createContext,
@@ -54,7 +63,10 @@ const PENDING_TABLES = [
   'pendingInventory',
   'offlineCustomers',
   'pendingExpenses',
+  'pendingIncome',
+  'pendingDebtors',
   'pendingDebtorPayments',
+  'pendingDebtorDeletes',
   'pendingVoidRequests',
 ];
 
@@ -148,8 +160,26 @@ export const OfflineProvider = ({ children }) => {
     return record;
   }, [refreshQueue]);
 
+  const addIncomeToQueue = useCallback(async (data) => {
+    const record = await addLocalRecord('pendingIncome', data);
+    await refreshQueue();
+    return record;
+  }, [refreshQueue]);
+
+  const addDebtorToQueue = useCallback(async (data, meta = {}) => {
+    const record = await addLocalRecord('pendingDebtors', data, meta);
+    await refreshQueue();
+    return record;
+  }, [refreshQueue]);
+
   const addDebtorPaymentToQueue = useCallback(async (data, meta = {}) => {
     const record = await addLocalRecord('pendingDebtorPayments', data, meta);
+    await refreshQueue();
+    return record;
+  }, [refreshQueue]);
+
+  const addDebtorDeleteToQueue = useCallback(async (data, meta = {}) => {
+    const record = await addLocalRecord('pendingDebtorDeletes', data, meta);
     await refreshQueue();
     return record;
   }, [refreshQueue]);
@@ -190,8 +220,6 @@ export const OfflineProvider = ({ children }) => {
     }
   }, [refreshQueue]);
 
-  // v1.4.0: user-confirmed retry of a FAILED record (e.g. sale that
-  // hit insufficient stock, now restocked). Resets to pending, syncs.
   const retryFailedRecord = useCallback(
     async (table, id) => {
       if (!PENDING_TABLES.includes(table) || id == null) return false;
@@ -209,8 +237,6 @@ export const OfflineProvider = ({ children }) => {
     [refreshQueue, syncQueue]
   );
 
-  // v1.4.0: user-confirmed discard of a FAILED record. Only synced=2
-  // rows can be deleted this way.
   const discardFailedRecord = useCallback(
     async (table, id) => {
       if (!PENDING_TABLES.includes(table) || id == null) return false;
@@ -253,7 +279,7 @@ export const OfflineProvider = ({ children }) => {
       const wasOnline = prevOnlineRef.current;
       setOnlineBoth(true);
       if (!wasOnline && canSync()) {
-        console.log('[Offline] Network back — auto-syncing in 800ms...');
+        console.log('[Offline] Network back, auto-syncing in 800ms...');
         if (syncTimeoutRef.current) clearTimeout(syncTimeoutRef.current);
         syncTimeoutRef.current = setTimeout(() => {
           if (canSync()) syncQueue();
@@ -267,7 +293,7 @@ export const OfflineProvider = ({ children }) => {
     };
 
     const handleAuthChanged = () => {
-      console.log('[Offline] Auth changed — running boot sync...');
+      console.log('[Offline] Auth changed, running boot sync...');
       runBootSync();
     };
 
@@ -296,7 +322,7 @@ export const OfflineProvider = ({ children }) => {
     if (!isOnline || queue.length === 0) return;
     const id = setInterval(() => {
       if (isOnlineRef.current && queueRef.current.length > 0 && canSync()) {
-        console.log('[Offline] Retry timer — pending:', queueRef.current.length, '— retrying sync...');
+        console.log('[Offline] Retry timer, pending:', queueRef.current.length, 'retrying sync...');
         syncQueue();
       }
     }, RETRY_INTERVAL_MS);
@@ -309,10 +335,10 @@ export const OfflineProvider = ({ children }) => {
       if (!isOnlineRef.current || !canSync()) return;
       const sinceLast = Date.now() - lastSyncAtRef.current;
       if (queueRef.current.length === 0 && sinceLast < FOREGROUND_COOLDOWN_MS) {
-        console.log('[Offline] Tab foregrounded — sync throttled, last sync', Math.round(sinceLast / 1000), 's ago');
+        console.log('[Offline] Tab foregrounded, sync throttled, last sync', Math.round(sinceLast / 1000), 's ago');
         return;
       }
-      console.log('[Offline] Tab foregrounded — syncing pending + pulling...');
+      console.log('[Offline] Tab foregrounded, syncing pending + pulling...');
       syncQueue();
     };
     document.addEventListener('visibilitychange', handleVisibility);
@@ -331,7 +357,10 @@ export const OfflineProvider = ({ children }) => {
       addInventoryToQueue,
       addCustomerToQueue,
       addExpenseToQueue,
+      addIncomeToQueue,
+      addDebtorToQueue,
       addDebtorPaymentToQueue,
+      addDebtorDeleteToQueue,
       addVoidRequestToQueue,
       cancelPendingRecords,
       retryFailedRecord,

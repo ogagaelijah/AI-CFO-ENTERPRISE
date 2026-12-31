@@ -1,11 +1,13 @@
 // src/interfaces/http/routes/debtorRoutes.js
-// v1.4.1 — M7 gate: offline-replica support.
+// v1.4.2 - POST / passes phone through (was dropped, offline
+//          create lost phone on sync).
+// v1.4.1 - M7 gate: offline-replica support.
 //          FIX vs v1.4.0: removed hasMore from GET /?since= response.
-//          Mobile pull terminates on returned.length < limit — hasMore was
+//          Mobile pull terminates on returned.length < limit, hasMore was
 //          redundant and length === limit caused one extra empty pull when
 //          the last page was exactly full. Since-path now returns
 //          data { debtors } + serverTime only.
-//          Preserves v1.4.0: ?since= → findByBusinessIdSince, POST / idempotent
+//          Preserves v1.4.0: ?since= findByBusinessIdSince, POST / idempotent
 //          create (clientId), POST /:id/payment idempotent, DELETE soft delete,
 //          GET /:id 404 for deleted, classifyError, active/overdue/summary,
 //          role guards, payment role includes CASHIER, invalidateAfterWrite.
@@ -46,7 +48,7 @@ function classifyError(error) {
 }
 
 // =============================================
-// GET /api/debtors?page=1&limit=50&search=YGY  (or ?since=… for sync)
+// GET /api/debtors?page=1&limit=50&search=YGY  (or ?since= for sync)
 // =============================================
 router.get('/', async (req, res) => {
     try {
@@ -58,7 +60,7 @@ router.get('/', async (req, res) => {
             return res.status(400).json({ success: false, message: 'Business context required' });
         }
 
-        // ★ M7: sync path — since present → bypass pagination → cursor-safe pull.
+        // M7: sync path, since present bypass pagination cursor-safe pull.
         if (since) {
             const limit = parseInt(req.query.limit) || 500;
             const offset = parseInt(req.query.offset) || 0;
@@ -99,7 +101,7 @@ router.get('/', async (req, res) => {
             },
         });
     } catch (error) {
-        console.error('❌ Error fetching debtors:', error);
+        console.error('Error fetching debtors:', error);
         res.status(classifyError(error)).json({ success: false, message: error.message || 'Failed to fetch debtors' });
     }
 });
@@ -121,7 +123,7 @@ router.get('/active', async (req, res) => {
             data: { debtors: debtors || [], totalOutstanding, count: debtors.length }
         });
     } catch (error) {
-        console.error('❌ Error fetching active debtors:', error);
+        console.error('Error fetching active debtors:', error);
         res.status(classifyError(error)).json({ success: false, message: error.message || 'Failed to fetch active debtors' });
     }
 });
@@ -143,7 +145,7 @@ router.get('/overdue', async (req, res) => {
             data: { debtors: debtors || [], totalOverdue, count: debtors.length }
         });
     } catch (error) {
-        console.error('❌ Error fetching overdue debtors:', error);
+        console.error('Error fetching overdue debtors:', error);
         res.status(classifyError(error)).json({ success: false, message: error.message || 'Failed to fetch overdue debtors' });
     }
 });
@@ -166,7 +168,7 @@ router.get('/summary', async (req, res) => {
             data: { ...summary, totalOutstanding, overdueCount: overdue.length }
         });
     } catch (error) {
-        console.error('❌ Error fetching debtor summary:', error);
+        console.error('Error fetching debtor summary:', error);
         res.status(classifyError(error)).json({ success: false, message: error.message || 'Failed to fetch debtor summary' });
     }
 });
@@ -195,13 +197,13 @@ router.get('/:id', async (req, res) => {
 
         res.json({ success: true, data: debtor });
     } catch (error) {
-        console.error('❌ Error fetching debtor:', error);
+        console.error('Error fetching debtor:', error);
         res.status(classifyError(error)).json({ success: false, message: error.message || 'Failed to fetch debtor' });
     }
 });
 
 // =============================================
-// POST /api/debtors — OWNER / ADMIN / MANAGER
+// POST /api/debtors OWNER / ADMIN / MANAGER
 // =============================================
 router.post('/', requireRole(...WRITE_ROLES), invalidateAfterWrite, async (req, res) => {
     try {
@@ -212,12 +214,12 @@ router.post('/', requireRole(...WRITE_ROLES), invalidateAfterWrite, async (req, 
             return res.status(400).json({ success: false, message: 'Business context required' });
         }
 
-        const { customerName, totalOwed, dueDate, customerType = 'CUSTOMER', notes = '' } = req.body;
+        const { customerName, phone = null, totalOwed, dueDate, customerType = 'CUSTOMER', notes = '' } = req.body;
 
-        // ★ M7: idempotency key — clientId / client_id only (never id).
+        // M7: idempotency key, clientId / client_id only (never id).
         const clientId = req.body.clientId ?? req.body.client_id ?? null;
 
-        // Fast path — retried offline create returns the existing debtor.
+        // Fast path, retried offline create returns the existing debtor.
         if (clientId) {
             const existing = await debtorRepo.findByClientId(businessId, clientId);
             if (existing) {
@@ -241,6 +243,7 @@ router.post('/', requireRole(...WRITE_ROLES), invalidateAfterWrite, async (req, 
             user_id: userId,
             business_id: businessId,
             customer_name: customerName,
+            phone: phone || null,
             total_owed: totalOwed,
             balance_remaining: totalOwed,
             status: 'ACTIVE',
@@ -256,13 +259,13 @@ router.post('/', requireRole(...WRITE_ROLES), invalidateAfterWrite, async (req, 
             data: debtor,
         });
     } catch (error) {
-        console.error('❌ Error creating debtor:', error);
+        console.error('Error creating debtor:', error);
         res.status(classifyError(error)).json({ success: false, message: error.message || 'Failed to create debtor' });
     }
 });
 
 // =============================================
-// POST /api/debtors/:id/payment — OWNER / ADMIN / MANAGER / CASHIER
+// POST /api/debtors/:id/payment OWNER / ADMIN / MANAGER / CASHIER
 // =============================================
 router.post('/:id/payment', requireRole(...PAYMENT_ROLES), invalidateAfterWrite, async (req, res) => {
     try {
@@ -271,7 +274,7 @@ router.post('/:id/payment', requireRole(...PAYMENT_ROLES), invalidateAfterWrite,
         const businessId = req.user.businessId;
         const { amount, notes = '', paymentMethod = 'CASH' } = req.body;
 
-        // ★ M7: payment idempotency key — clientId / client_id only.
+        // M7: payment idempotency key, clientId / client_id only.
         const clientId = req.body.clientId ?? req.body.client_id ?? null;
 
         if (!businessId) {
@@ -292,7 +295,7 @@ router.post('/:id/payment', requireRole(...PAYMENT_ROLES), invalidateAfterWrite,
             clientId,
         });
 
-        // ★ M7: idempotent retry — return 200 with the existing payment, no double balance change.
+        // M7: idempotent retry, return 200 with the existing payment, no double balance change.
         if (result.isDuplicate) {
             return res.status(200).json({
                 success: true,
@@ -316,13 +319,13 @@ router.post('/:id/payment', requireRole(...PAYMENT_ROLES), invalidateAfterWrite,
             }
         });
     } catch (error) {
-        console.error('❌ Error recording debtor payment:', error);
+        console.error('Error recording debtor payment:', error);
         res.status(classifyError(error)).json({ success: false, message: error.message || 'Failed to record payment' });
     }
 });
 
 // =============================================
-// DELETE /api/debtors/:id — OWNER / ADMIN / MANAGER
+// DELETE /api/debtors/:id OWNER / ADMIN / MANAGER
 // =============================================
 router.delete('/:id', requireRole(...WRITE_ROLES), invalidateAfterWrite, async (req, res) => {
     try {
@@ -343,7 +346,7 @@ router.delete('/:id', requireRole(...WRITE_ROLES), invalidateAfterWrite, async (
             return res.status(403).json({ success: false, message: 'Access denied' });
         }
 
-        // Already soft-deleted → idempotent success.
+        // Already soft-deleted, idempotent success.
         if (existing.deleted_at) {
             return res.json({
                 success: true,
@@ -359,14 +362,14 @@ router.delete('/:id', requireRole(...WRITE_ROLES), invalidateAfterWrite, async (
             });
         }
 
-        // ★ M7: soft delete (sets deleted_at + updated_at; since-pull propagates tombstone).
+        // M7: soft delete (sets deleted_at + updated_at; since-pull propagates tombstone).
         const deleted = await debtorRepo.softDelete(debtorId);
         if (!deleted) {
             return res.status(404).json({ success: false, message: 'Debtor not found' });
         }
         res.json({ success: true, message: 'Debtor deleted successfully' });
     } catch (error) {
-        console.error('❌ Error deleting debtor:', error);
+        console.error('Error deleting debtor:', error);
         res.status(classifyError(error)).json({ success: false, message: error.message || 'Failed to delete debtor' });
     }
 });

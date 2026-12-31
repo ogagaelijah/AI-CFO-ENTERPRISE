@@ -1,21 +1,22 @@
 // src/application/useCases/sales/RecordSaleUseCase.js
-// v4.0.4 — Debtor ledger tally fix: total_owed = total credit given.
+// v4.0.5 - Return debtorId from sale (create/update/duplicate
+//          replay) so offline payment queued against a pending
+//          sale can be rewritten to server debtor after sync.
+// v4.0.4 - Debtor ledger tally fix: total_owed = total credit given.
 //          _createOrUpdateDebtor increments total_owed by full sale
 //          amount (balanceRemaining + paidAmount), was balance only,
 //          so PARTIAL sales broke total_owed = amount_paid + balance.
 //          Reuses PAID debtor row (reopens) so lifetime cumulative
 //          does not reset. Backfill existing rows separately.
-// v4.0.3 — Universal Base Unit Math Engine.
+// v4.0.3 - Universal Base Unit Math Engine.
 //          - Removes ALL frontend math trust for multiplier + cost.
 //          - Uses InventoryRepository.resolveSalePricing(businessId, inventoryId, soldUnit) for DB multiplier + cost.
 //          - Selling price is editable at sale (discount override), else uses DB list price.
 //          - FIX v4.0.1: Restores _findOrCreateInventoryItem (Telegram + name-only sales).
 //          - FIX v4.0.1: Single-item path passes soldUnit through (no hardcoded 'Piece').
-//          - FIX v4.0.1: Single-item unitPrice NaN → falls back to DB list price.
+//          - FIX v4.0.1: Single-item unitPrice NaN falls back to DB list price.
 //          - FIX v4.0.2: PARTIAL + amount >= backend total auto-promotes to PAID. Balance never negative.
 //          - FIX v4.0.3: Forwards base_qty / sold_unit / unit_multiplier to SaleRepository.create().
-//                        Was built in Sale entity but dropped in create() → repo defaulted to 0 / 'Piece' / 1.
-//                        Now sale history correctly shows Quarter Bag / Half Carton / etc.
 //          - Preserves Offline Sync (clientId idempotency + UNIQUE race catch).
 //          - Preserves Debtor, Payment, Notification, Customer, Movement (log-only) logic.
 
@@ -25,7 +26,6 @@ const UserRepository = require('../../../infrastructure/database/sqlite/reposito
 const NotificationRepository = require('../../../infrastructure/database/sqlite/repositories/NotificationRepository');
 const { sendBulkPushNotifications } = require('../../../infrastructure/services/notifications/ExpoPushService');
 
-// Helper to prevent floating-point drift
 const round3 = (num) => Math.round((Number(num) || 0 + Number.EPSILON) * 1000) / 1000;
 const round2 = (num) => Math.round((Number(num) || 0 + Number.EPSILON) * 100) / 100;
 
@@ -48,6 +48,27 @@ class RecordSaleUseCase {
         this.notificationRepository = new NotificationRepository();
     }
 
+    // v4.0.5
+    async _findDebtorIdForExistingSale(businessId, sale) {
+        try {
+            if (!sale || !this.debtorRepository) return null;
+            const balance = Number(sale.balance_remaining ?? sale.balanceRemaining) || 0;
+            if (balance <= 0) return null;
+            const name = sale.customer_name || sale.customerName;
+            if (!name) return null;
+            const existing = await this.debtorRepository.findByCustomerName(businessId, name);
+            const debtor =
+                (existing || []).find(d => Number(d.reference_id) === Number(sale.id)) ||
+                (existing || []).find(d => Number(d.balance_remaining) > 0) ||
+                (existing || [])[0] ||
+                null;
+            return debtor?.id ?? null;
+        } catch (e) {
+            console.error('[RecordSaleUseCase] debtor lookup for duplicate sale failed:', e.message);
+            return null;
+        }
+    }
+
     async execute({
         clientId,
         userId,
@@ -68,18 +89,16 @@ class RecordSaleUseCase {
         notes = '',
         soldUnit = 'Piece',
         dueDays = null,
-        // Note: totalCost, totalRevenue, totalProfit, unitMultiplier are explicitly ignored.
-        // Frontend sends: quantity + soldUnit + sellingPrice (override). Backend resolves multiplier + cost.
     }) {
         if (!userId) throw new Error('User ID is required');
         if (!businessId) throw new Error('Business ID is required');
 
         try {
-            // ★ IDEMPOTENCY GUARD — fast path for offline sync
             if (clientId) {
                 const existingSale = await this.saleRepository.findByClientId(businessId, clientId);
                 if (existingSale) {
-                    return { success: true, sale: existingSale, isDuplicate: true };
+                    const debtorId = await this._findDebtorIdForExistingSale(businessId, existingSale);
+                    return { success: true, sale: existingSale, debtorId, isDuplicate: true };
                 }
             }
 
@@ -102,7 +121,6 @@ class RecordSaleUseCase {
                 skipInventory, inventoryId, saleDate, notes, soldUnit, finalDueDate,
             });
         } catch (err) {
-            // ★ RACE CONDITION GUARD — slow path for offline sync duplicates
             const msg = err?.message || '';
             const isUniqueViolation =
                 /UNIQUE constraint failed/i.test(msg) ||
@@ -115,7 +133,8 @@ class RecordSaleUseCase {
                 const existingSale = await this.saleRepository.findByClientId(businessId, clientId);
                 if (existingSale) {
                     console.log(`[RecordSaleUseCase] Race detected for clientId ${clientId}. Returning existing sale.`);
-                    return { success: true, sale: existingSale, isDuplicate: true };
+                    const debtorId = await this._findDebtorIdForExistingSale(businessId, existingSale);
+                    return { success: true, sale: existingSale, debtorId, isDuplicate: true };
                 }
             }
 
@@ -125,7 +144,7 @@ class RecordSaleUseCase {
 
     async _sendSaleNotification({ businessId, cashierId, customerName, itemNames, totalRevenue, invoiceNo }) {
         const bodyText = `${customerName} bought ${itemNames} for ₦${Number(totalRevenue).toLocaleString()}`;
-        const titleText = `🛒 New Sale: ${invoiceNo}`;
+        const titleText = `New Sale: ${invoiceNo}`;
 
         let members = [];
         try {
@@ -137,10 +156,7 @@ class RecordSaleUseCase {
 
         const cashier = members.find(m => m.user_id === cashierId);
         const isCashierOwner = cashier && cashier.role === 'OWNER';
-
-        if (isCashierOwner) {
-            return;
-        }
+        if (isCashierOwner) return;
 
         const owners = members.filter(m => m.role === 'OWNER');
         if (owners.length === 0) return;
@@ -175,7 +191,6 @@ class RecordSaleUseCase {
         quantityBefore, quantityAfter, referenceId, createdAt, notes = '',
     }) {
         if (!this.inventoryMovementRepository) return;
-
         try {
             const totalCost = round2(Number(quantity) * (Number(unitCost) || 0));
             await this.inventoryMovementRepository.create({
@@ -232,9 +247,6 @@ class RecordSaleUseCase {
         return { customerId: created.id, customerType: created.type || 'CUSTOMER' };
     }
 
-    // ★ RESTORED v4.0.1: Needed for Telegram + name-only sales + new items.
-    // Finds by ID, then by normalized name, then auto-creates with quantity 0.
-    // Does NOT set pricing — pricing comes from resolveSalePricing() after this.
     async _findOrCreateInventoryItem({ userId, businessId, itemName, inventoryId }) {
         if (!itemName && !inventoryId) return null;
 
@@ -281,17 +293,14 @@ class RecordSaleUseCase {
         businessId, userId, customerName, customerPhone, customerId, balanceRemaining, paidAmount,
         referenceId, notes, finalDueDate,
     }) {
-        if (!customerName || balanceRemaining <= 0) return;
+        if (!customerName || balanceRemaining <= 0) return null;
 
         const existing = await this.debtorRepository.findByCustomerName(businessId, customerName);
-        // ★ v4.0.4: prefer open debtor, else reuse PAID row (reopen)
-        // so lifetime total_owed/amount_paid cumulative does not reset.
         const openDebtor =
             (existing || []).find(d => Number(d.balance_remaining) > 0) ||
             (existing || [])[0] ||
             null;
 
-        // ★ v4.0.4: total_owed = total credit given = full sale amount.
         const creditGiven = round2(Number(balanceRemaining || 0) + Number(paidAmount || 0));
 
         if (openDebtor) {
@@ -304,29 +313,30 @@ class RecordSaleUseCase {
             if (finalDueDate) updateData.due_date = finalDueDate.toISOString();
             if (customerPhone && !openDebtor.customer_phone) updateData.customer_phone = customerPhone;
 
-            await this.debtorRepository.update(openDebtor.id, updateData);
-        } else {
-            const fallbackDate = new Date();
-            fallbackDate.setDate(fallbackDate.getDate() + 3);
-            const dueDateToSave = finalDueDate ? finalDueDate.toISOString() : fallbackDate.toISOString();
-
-            await this.debtorRepository.create({
-                user_id: userId,
-                business_id: businessId,
-                customer_name: customerName,
-                customer_phone: customerPhone || null,
-                customer_id: customerId || null,
-                // ★ v4.0.4: was balanceRemaining only
-                total_owed: creditGiven,
-                balance_remaining: balanceRemaining,
-                amount_paid: paidAmount,
-                status: 'ACTIVE',
-                reference_type: 'SALE',
-                reference_id: referenceId,
-                notes: notes || '',
-                due_date: dueDateToSave,
-            });
+            const updated = await this.debtorRepository.update(openDebtor.id, updateData);
+            return updated?.id ?? openDebtor.id;
         }
+
+        const fallbackDate = new Date();
+        fallbackDate.setDate(fallbackDate.getDate() + 3);
+        const dueDateToSave = finalDueDate ? finalDueDate.toISOString() : fallbackDate.toISOString();
+
+        const created = await this.debtorRepository.create({
+            user_id: userId,
+            business_id: businessId,
+            customer_name: customerName,
+            customer_phone: customerPhone || null,
+            customer_id: customerId || null,
+            total_owed: creditGiven,
+            balance_remaining: balanceRemaining,
+            amount_paid: paidAmount,
+            status: 'ACTIVE',
+            reference_type: 'SALE',
+            reference_id: referenceId,
+            notes: notes || '',
+            due_date: dueDateToSave,
+        });
+        return created?.id ?? null;
     }
 
     async _executeMultiItem({
@@ -355,7 +365,6 @@ class RecordSaleUseCase {
             for (const raw of items) {
                 const qty = Number(raw.quantity) || 1;
                 const soldUnit = raw.soldUnit || 'Piece';
-                // Selling price is editable at sale (discount). Null/empty = use DB list price.
                 const frontendSellingPrice = (raw.sellingPrice !== undefined && raw.sellingPrice !== null && raw.sellingPrice !== '')
                     ? Number(raw.sellingPrice)
                     : null;
@@ -370,7 +379,6 @@ class RecordSaleUseCase {
                 let finalInventoryId = raw.inventoryId || null;
 
                 if (!skipInventory) {
-                    // ★ 1. Resolve item first (ID → name → auto-create) — preserves Telegram + name-only
                     const item = await this._findOrCreateInventoryItem({
                         userId, businessId, itemName: raw.name, inventoryId: raw.inventoryId,
                     });
@@ -378,7 +386,6 @@ class RecordSaleUseCase {
                         finalInventoryId = item.id;
                         finalItemName = item.item_name || raw.name;
 
-                        // ★ 2. THE TRUTH ENGINE: multiplier + cost + list price from DB only
                         const pricing = await this.inventoryRepository.resolveSalePricing(
                             businessId, item.id, soldUnit
                         );
@@ -408,9 +415,7 @@ class RecordSaleUseCase {
                     }
                 }
 
-                // Selling price: frontend override wins if provided, else DB list price
                 const sellPrice = frontendSellingPrice !== null ? frontendSellingPrice : resolvedListPrice;
-
                 const baseQty = round3(qty * resolvedMultiplier);
                 const itemRevenue = round2(qty * sellPrice);
                 const itemCogs = round2(baseQty * resolvedCostPerBase);
@@ -437,8 +442,6 @@ class RecordSaleUseCase {
             const marginPct = totalRevenueValue > 0 ? (grossProfit / totalRevenueValue) * 100 : 0;
             const itemNames = processedItems.map(i => i.name).join(', ');
 
-            // ★ FIXED v4.0.2: Backend is final truth for payment status. Frontend estimate may differ.
-            // PARTIAL + amount >= backend total => PAID. Balance never negative.
             let effectivePaymentStatus = paymentStatus;
             let amountPaidValue = round2(Number(amountPaid) || 0);
             if (effectivePaymentStatus === 'PAID' && amountPaidValue <= 0) {
@@ -503,7 +506,6 @@ class RecordSaleUseCase {
                 items: processedItems,
                 invoice_no: invoiceNo,
                 notes: notes || '',
-                // ★ FIXED v4.0.3: Forward multi-pack fields to SaleRepository v3.6.0
                 base_qty: totalBaseQty,
                 sold_unit: processedItems.length === 1 ? processedItems[0].soldUnit : 'Mixed',
                 unit_multiplier: processedItems.length === 1 ? processedItems[0].unitMultiplier : 1,
@@ -536,7 +538,7 @@ class RecordSaleUseCase {
                 }
             }
 
-            await this._createOrUpdateDebtor({
+            const debtorId = await this._createOrUpdateDebtor({
                 businessId, userId, customerName, customerPhone, customerId: finalCustomerId,
                 balanceRemaining, paidAmount: amountPaidValue,
                 referenceId: savedSale.id, notes, finalDueDate,
@@ -545,6 +547,7 @@ class RecordSaleUseCase {
             resultToReturn = {
                 success: true,
                 sale: savedSale,
+                debtorId,
                 customerId: finalCustomerId,
                 customerType: finalCustomerType,
                 totalCost: totalCogs,
@@ -579,13 +582,10 @@ class RecordSaleUseCase {
         const qty = Number(quantity);
         if (!qty || qty <= 0) throw new Error('Quantity must be greater than 0');
 
-        // ★ FIXED v4.0.1: unitPrice is optional. If missing/NaN, use DB list price after resolve.
-        // Do NOT throw on NaN here — resolve first, then decide.
         const hasFrontendPrice = unitPrice !== undefined && unitPrice !== null && unitPrice !== '' && Number.isFinite(Number(unitPrice));
         const frontendPrice = hasFrontendPrice ? Number(unitPrice) : null;
         if (frontendPrice !== null && frontendPrice < 0) throw new Error('Unit price cannot be negative');
 
-        // ★ FIXED v4.0.1: soldUnit passed through from execute(), NOT hardcoded to 'Piece'
         const cleanSoldUnit = String(soldUnit || 'Piece').trim() || 'Piece';
 
         let resultToReturn = null;
@@ -602,7 +602,6 @@ class RecordSaleUseCase {
             let baseQty = qty;
 
             if (!skipInventory) {
-                // ★ 1. Resolve item first (ID → name → auto-create)
                 inventoryItem = await this._findOrCreateInventoryItem({
                     userId, businessId, itemName, inventoryId,
                 });
@@ -610,7 +609,6 @@ class RecordSaleUseCase {
                     finalInventoryId = inventoryItem.id;
                     finalItemName = inventoryItem.item_name || itemName;
 
-                    // ★ 2. Truth engine with correct soldUnit
                     const pricing = await this.inventoryRepository.resolveSalePricing(
                         businessId, inventoryItem.id, cleanSoldUnit
                     );
@@ -633,11 +631,9 @@ class RecordSaleUseCase {
                 }
             }
 
-            // Selling price: frontend override wins, else DB list price
             const sellPrice = frontendPrice !== null ? frontendPrice : resolvedListPrice;
             const totalPrice = round2(qty * sellPrice);
 
-            // ★ FIXED v4.0.2: Backend is final truth for payment status.
             let effectivePaymentStatus = paymentStatus;
             let amountPaidValue = round2(Number(amountPaid) || 0);
             if (effectivePaymentStatus === 'PAID' && amountPaidValue <= 0) {
@@ -724,7 +720,6 @@ class RecordSaleUseCase {
                 items: itemsArray,
                 invoice_no: invoiceNo,
                 notes: notes || '',
-                // ★ FIXED v4.0.3: Forward multi-pack fields to SaleRepository v3.6.0
                 base_qty: baseQty,
                 sold_unit: cleanSoldUnit,
                 unit_multiplier: resolvedMultiplier,
@@ -755,7 +750,7 @@ class RecordSaleUseCase {
                 }
             }
 
-            await this._createOrUpdateDebtor({
+            const debtorId = await this._createOrUpdateDebtor({
                 businessId, userId, customerName, customerPhone, customerId: finalCustomerId,
                 balanceRemaining, paidAmount: amountPaidValue,
                 referenceId: savedSale.id, notes, finalDueDate,
@@ -764,6 +759,7 @@ class RecordSaleUseCase {
             resultToReturn = {
                 success: true,
                 sale: savedSale,
+                debtorId,
                 customerId: finalCustomerId,
                 customerType: finalCustomerType,
                 unitCost: resolvedCostPerBase,

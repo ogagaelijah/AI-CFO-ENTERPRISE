@@ -1,6 +1,8 @@
 // frontend/src/components/Income/IncomeTable.jsx
+// v1.1.0 - Pending badge for offline rows (_pending), edit/delete
+//          disabled until synced.
 
-import { Eye, Edit, Trash2 } from 'lucide-react';
+import { Eye, Edit, Trash2, Clock } from 'lucide-react';
 
 const IncomeTable = ({ incomes, onView, onEdit, onDelete }) => {
   const formatDate = (date) => {
@@ -37,12 +39,18 @@ const IncomeTable = ({ incomes, onView, onEdit, onDelete }) => {
             {incomes.map((income) => (
               <tr key={income.id} className="hover:bg-gray-50 dark:hover:bg-slate-700/50 transition">
                 <td className="px-4 py-3">
-                  <div>
+                  <div className="flex items-center gap-2">
                     <p className="text-sm font-medium text-gray-900 dark:text-white">{income.source}</p>
+                    {income._pending && (
+                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium bg-amber-100 text-amber-700 dark:bg-amber-900/30 dark:text-amber-400">
+                        <Clock className="w-3 h-3" />
+                        Pending
+                      </span>
+                    )}
                   </div>
                 </td>
                 <td className="px-4 py-3 text-right text-sm font-medium text-green-600 dark:text-green-400">
-                  ₦{(income.amount || 0).toLocaleString()}
+                  ₦{(Number(income.amount) || 0).toLocaleString()}
                 </td>
                 <td className="px-4 py-3 text-sm text-gray-600 dark:text-gray-300">
                   {income.description || 'N/A'}
@@ -60,15 +68,17 @@ const IncomeTable = ({ incomes, onView, onEdit, onDelete }) => {
                   </button>
                   <button
                     onClick={() => onEdit(income)}
-                    className="p-1 text-gray-400 hover:text-blue-600 transition"
-                    title="Edit"
+                    disabled={!!income._pending}
+                    className={`p-1 transition ${income._pending ? 'text-gray-300 dark:text-slate-600 cursor-not-allowed' : 'text-gray-400 hover:text-blue-600'}`}
+                    title={income._pending ? 'Pending sync' : 'Edit'}
                   >
                     <Edit className="w-4 h-4" />
                   </button>
                   <button
                     onClick={() => onDelete(income.id)}
-                    className="p-1 text-gray-400 hover:text-red-600 transition"
-                    title="Delete"
+                    disabled={!!income._pending}
+                    className={`p-1 transition ${income._pending ? 'text-gray-300 dark:text-slate-600 cursor-not-allowed' : 'text-gray-400 hover:text-red-600'}`}
+                    title={income._pending ? 'Pending sync' : 'Delete'}
                   >
                     <Trash2 className="w-4 h-4" />
                   </button>

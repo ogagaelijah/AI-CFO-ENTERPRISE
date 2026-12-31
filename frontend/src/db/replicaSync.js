@@ -1,12 +1,14 @@
 // frontend/src/db/replicaSync.js
-// v1.1.0 — Expenses replica: pullExpenses added after debtors
-//          (no dependencies — standalone table).
-// v1.0.1 — Phase M6-W: replica sync orchestration.
-//          - pullAllReplicas(): customers → inventory → sales → debtors
-//            → expenses (dependency order — sales reference customers
-//            & inventory; debtors may be created by a sale, so sales
-//            before debtors; expenses standalone, last).
-//            Each pull is isolated in try/catch — one failure doesn't stop
+// v1.2.0 - Income replica: pullIncome added after expenses
+//          (no dependencies, standalone table).
+// v1.1.0 - Expenses replica: pullExpenses added after debtors
+//          (no dependencies, standalone table).
+// v1.0.1 - Phase M6-W: replica sync orchestration.
+//          - pullAllReplicas(): customers, inventory, sales, debtors,
+//            expenses, income (dependency order, sales reference
+//            customers & inventory; debtors may be created by a sale,
+//            so sales before debtors; expenses/income standalone, last).
+//            Each pull is isolated in try/catch, one failure doesn't stop
 //            the rest, EXCEPT 401 which aborts the whole pull (mobile rule).
 //          - syncAll(): push (syncPendingData) then pull (pullAllReplicas).
 //            Push-before-pull: server-authoritative deltas (stock, COGS,
@@ -22,6 +24,7 @@ import {
   pullSales,
   pullDebtors,
   pullExpenses,
+  pullIncome,
 } from './replicaRepository';
 
 const isOffline = () =>
@@ -43,6 +46,7 @@ async function pullAllInternal() {
     ['pullSales', pullSales],
     ['pullDebtors', pullDebtors],
     ['pullExpenses', pullExpenses],
+    ['pullIncome', pullIncome],
   ];
 
   const results = {};
@@ -68,7 +72,7 @@ async function pullAllInternal() {
 
 /**
  * Pull all replica tables in dependency order.
- * customers → inventory → sales → debtors → expenses.
+ * customers, inventory, sales, debtors, expenses, income.
  * Each pull isolated: one failure never blocks the others (except 401).
  * Single-flight: concurrent callers share the same promise.
  */
@@ -81,7 +85,7 @@ export const pullAllReplicas = async () => {
 };
 
 /**
- * Full sync: push pending queue → pull server deltas into the replica.
+ * Full sync: push pending queue, then pull server deltas into the replica.
  * Returns { pushed, pulled } or { skipped, reason } when offline.
  * Single-flight: concurrent callers share the same promise.
  */
